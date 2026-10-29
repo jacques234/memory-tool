@@ -1,6 +1,6 @@
 # Backlog: Vector Memory Agent API
 
-> Estado actual: Git inicializado, rama `feature/slice-1-cliente-ollama`. Slice 1 completado y verificado; Slice 2 pendiente.
+> Estado actual: Git inicializado, rama `feature/slice-2-persistencia-base`. Slice 2 completado y verificado; Slice 3 pendiente.
 
 ## Slice 0: Infraestructura y Entorno
 
@@ -18,11 +18,11 @@
 
 ## Slice 2: Capa de Persistencia Base (Vectores Crudos)
 
-- [ ] Añadir `sqlx` (con features postgres, uuid, json) al `Cargo.toml`.
-- [ ] Crear los modelos de dominio base (`MemoryRecord`).
-- [ ] Implementar `store_memory` (inserción básica).
-- [ ] Implementar `search_similar` (solo búsqueda por vector `<=>`).
-- [ ] Hacer que los tests pasen contra una BD de prueba local (sin filtrar proyectos aún).
+- [x] Añadir `sqlx` (con features postgres, uuid, json) al `Cargo.toml`.
+- [x] Crear los modelos de dominio base (`MemoryRecord`).
+- [x] Implementar `store_memory` (inserción básica).
+- [x] Implementar `search_similar` (solo búsqueda por vector `<=>`).
+- [x] Hacer que los tests pasen contra una BD de prueba local (sin filtrar proyectos aún).
 
 ## Slice 3: Persistencia Avanzada (Namespaces por Proyecto)
 
