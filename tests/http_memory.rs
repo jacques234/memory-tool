@@ -268,7 +268,7 @@ async fn test_store_multi_paragraph_summary_creates_children_and_search_returns_
     let (base_url, app_server) = spawn_app(pool.clone(), &ollama_url).await?;
     let client = reqwest::Client::new();
 
-    let summary = "Resumen de la sesión de arquitectura con el agente.\n\nDecisión tomada: El servicio de autenticación usará tokens JWT con rotación cada 15 minutos.";
+    let summary = "Resumen de la sesión de arquitectura con el equipo técnico de backend y devops para definir estándares.\n\nDecisión tomada: El servicio de autenticación usará tokens JWT con rotación cada 15 minutos en producción.";
 
     let store_resp = client
         .post(format!("{base_url}/memory/store"))

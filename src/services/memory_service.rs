@@ -121,12 +121,37 @@ fn split_into_chunks(content: &str) -> Vec<String> {
         vec![normalized.as_str()]
     };
 
-    let mut chunks = Vec::new();
-    for paragraph in raw_paragraphs {
-        let trimmed = paragraph.trim();
+    let mut merged_paragraphs: Vec<String> = Vec::new();
+    for p in raw_paragraphs {
+        let trimmed = p.trim();
         if trimmed.is_empty() {
             continue;
         }
+        if let Some(last) = merged_paragraphs.last_mut() {
+            if last.len() < 80 {
+                last.push_str("\n\n");
+                last.push_str(trimmed);
+                continue;
+            }
+        }
+        merged_paragraphs.push(trimmed.to_string());
+    }
+
+    if merged_paragraphs.len() >= 2 {
+        if let Some(last) = merged_paragraphs.last() {
+            if last.len() < 80 {
+                let last_val = merged_paragraphs.pop().unwrap_or_default();
+                if let Some(prev) = merged_paragraphs.last_mut() {
+                    prev.push_str("\n\n");
+                    prev.push_str(&last_val);
+                }
+            }
+        }
+    }
+
+    let mut chunks = Vec::new();
+    for paragraph in merged_paragraphs {
+        let trimmed = paragraph.trim();
         if trimmed.len() <= 400 {
             chunks.push(trimmed.to_string());
         } else {

@@ -48,7 +48,7 @@ pub async fn store_child_memory(
     memory_from_row(row)
 }
 
-const MAX_COSINE_DISTANCE: f64 = 0.48;
+const MAX_COSINE_DISTANCE: f64 = 0.42;
 
 pub async fn search_similar(
     pool: &PgPool,
