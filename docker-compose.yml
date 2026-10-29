@@ -35,6 +35,7 @@ services:
     command: sleep infinity
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-memory}:${POSTGRES_PASSWORD:-memory}@postgres:5432/${POSTGRES_DB:-memory}
+      TEST_DATABASE_URL: postgresql://${POSTGRES_USER:-memory}:${POSTGRES_PASSWORD:-memory}@postgres:5432/memory_test
       OLLAMA_HOST: http://ollama:11434
     volumes:
       - .:/app
