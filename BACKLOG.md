@@ -1,6 +1,6 @@
 # Backlog: Vector Memory Agent API
 
-> Estado actual: Git inicializado, rama `feature/slice-5-adaptador-agentes`. Slice 5 completado y verificado; todos los slices completados.
+> Estado actual: Git inicializado, rama `feature/slice-6-busqueda-hibrida`. Slice 6 (Búsqueda Híbrida) completado y verificado; todos los slices completados.
 
 ## Slice 0: Infraestructura y Entorno
 
@@ -43,3 +43,9 @@
 
 - [x] Generar archivo `openapi.json` o manifiesto MCP.
 - [x] Documentar el payload exacto de entrada y salida para configuración de herramientas en Claude, Cursor o Kiro.
+
+## Slice 6: Búsqueda Híbrida (Full-Text + Vectorial con RRF)
+
+- [x] Añadir migración `002_hybrid_search.sql` con índice GIN de texto completo (`spanish` + `simple`).
+- [x] Implementar `search_hybrid` combinando similitud vectorial (`<= 0.48`) y coincidencia léxica (`ts_rank_cd`) mediante Reciprocal Rank Fusion (RRF).
+- [x] Conectar `MemoryService::search` a `search_hybrid` y verificar con tests de persistencia y HTTP.
