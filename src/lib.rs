@@ -1,5 +1,6 @@
 pub mod domain;
 pub mod infrastructure;
+pub mod mcp;
 pub mod routes;
 pub mod services;
 

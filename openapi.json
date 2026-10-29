@@ -1,0 +1,135 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Vector Memory Agent API",
+    "version": "0.1.0",
+    "description": "Long-term vector memory for autonomous agents. Text is embedded locally with Ollama (nomic-embed-text, 768 dimensions) and stored in PostgreSQL with pgvector. Memories are isolated by project_id."
+  },
+  "servers": [
+    { "url": "http://127.0.0.1:8088", "description": "Local Docker Compose (memory_api)" }
+  ],
+  "paths": {
+    "/memory/store": {
+      "post": {
+        "operationId": "storeMemory",
+        "summary": "Store a memory",
+        "description": "Generates an embedding for content and stores it under project_id.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/StoreRequest" },
+              "example": { "project_id": "proyecto-A", "content": "The API listens on port 8088.", "metadata": { "source": "notes" } }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Stored record, including its embedding.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MemoryRecord" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" },
+          "422": { "$ref": "#/components/responses/UnprocessableEntity" },
+          "500": { "$ref": "#/components/responses/DatabaseError" },
+          "502": { "$ref": "#/components/responses/EmbeddingError" }
+        }
+      }
+    },
+    "/memory/search": {
+      "post": {
+        "operationId": "searchMemory",
+        "summary": "Search memories by similarity",
+        "description": "Embeds query and returns the project's records ordered by cosine distance (closest first). Records from other projects are never returned.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/SearchRequest" },
+              "example": { "project_id": "proyecto-A", "query": "which port does the API use?", "limit": 5, "metadata": { "source": "notes" } }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Matching records, most similar first.",
+            "content": {
+              "application/json": {
+                "schema": { "type": "array", "items": { "$ref": "#/components/schemas/MemoryRecord" } }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "415": { "$ref": "#/components/responses/UnsupportedMediaType" },
+          "422": { "$ref": "#/components/responses/UnprocessableEntity" },
+          "500": { "$ref": "#/components/responses/DatabaseError" },
+          "502": { "$ref": "#/components/responses/EmbeddingError" }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "StoreRequest": {
+        "type": "object",
+        "required": ["project_id", "content"],
+        "properties": {
+          "project_id": { "type": "string", "description": "Namespace; must not be empty or whitespace." },
+          "content": { "type": "string", "description": "Text to remember; must not be empty or whitespace." },
+          "metadata": { "type": "object", "description": "Optional JSON object stored with the record. Defaults to {}." }
+        }
+      },
+      "SearchRequest": {
+        "type": "object",
+        "required": ["project_id", "query"],
+        "properties": {
+          "project_id": { "type": "string", "description": "Namespace to search; must not be empty or whitespace." },
+          "query": { "type": "string", "description": "Text to search for; must not be empty or whitespace." },
+          "limit": { "type": "integer", "format": "int64", "minimum": 1, "default": 10, "description": "Maximum number of records." },
+          "metadata": { "type": "object", "description": "Optional containment filter (PostgreSQL JSONB @>): only records whose metadata contains this object." }
+        }
+      },
+      "MemoryRecord": {
+        "type": "object",
+        "required": ["id", "project_id", "content", "embedding", "metadata"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "project_id": { "type": "string" },
+          "content": { "type": "string" },
+          "embedding": { "type": "array", "items": { "type": "number", "format": "float" }, "minItems": 768, "maxItems": 768 },
+          "metadata": { "type": "object" }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "required": ["error"],
+        "properties": { "error": { "type": "string" } }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Empty project_id, content, or query (JSON body {\"error\": ...}), or malformed JSON (plain-text body from Axum).",
+        "content": {
+          "application/json": { "schema": { "$ref": "#/components/schemas/Error" } },
+          "text/plain": { "schema": { "type": "string" } }
+        }
+      },
+      "UnsupportedMediaType": {
+        "description": "Missing or wrong Content-Type; send application/json. Plain-text body from Axum.",
+        "content": { "text/plain": { "schema": { "type": "string" } } }
+      },
+      "UnprocessableEntity": {
+        "description": "Valid JSON with missing required fields or wrong types. Plain-text body from Axum.",
+        "content": { "text/plain": { "schema": { "type": "string" } } }
+      },
+      "DatabaseError": {
+        "description": "PostgreSQL failure.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "EmbeddingError": {
+        "description": "Ollama embedding failure.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      }
+    }
+  }
+}

@@ -2,6 +2,7 @@
 name = "memory_tool"
 version = "0.1.0"
 edition = "2021"
+default-run = "memory_tool"
 
 [dependencies]
 axum = "0.8"
@@ -10,5 +11,5 @@ reqwest = { version = "0.12", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sqlx = { version = "0.8", features = ["postgres", "uuid", "json", "macros", "migrate", "runtime-tokio-rustls"] }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "sync"] }
 uuid = { version = "1", features = ["serde"] }
