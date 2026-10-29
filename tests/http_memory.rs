@@ -319,3 +319,94 @@ async fn test_store_multi_paragraph_summary_creates_children_and_search_returns_
         .map_err(|_| std::io::Error::other("mock Ollama panicked"))??;
     Ok(())
 }
+
+#[tokio::test]
+async fn test_search_memory_reranks_and_filters_discarded_decisions_outside_db(
+) -> Result<(), TestError> {
+    let _guard = HTTP_DB_LOCK.lock().await;
+    let pool = http_pool().await?;
+    sqlx::query("TRUNCATE agent_memory").execute(&pool).await?;
+
+    let discarded_embedding = vec![0.1_f32; 768];
+    let mut active_embedding = vec![0.1_f32; 768];
+    active_embedding[0] = 0.2_f32;
+
+    let discarded = store_memory(
+        &pool,
+        "proyecto-A",
+        "Descartamos configurar el TTL de Redis en caché; no usaremos Redis.",
+        &discarded_embedding,
+        &json!({"status": "discarded"}),
+    )
+    .await?;
+    let active = store_memory(
+        &pool,
+        "proyecto-A",
+        "Decisión final: Las sesiones activas se guardarán en Redis con un TTL de 120 segundos.",
+        &active_embedding,
+        &json!({"status": "accepted"}),
+    )
+    .await?;
+
+    // Make `discarded` slightly newer in PostgreSQL so DB RRF + recency ranks `discarded` at index 0 and `active` at index 1
+    sqlx::query("UPDATE agent_memory SET created_at = NOW() - INTERVAL '2 days' WHERE id = $1")
+        .bind(active.id)
+        .execute(&pool)
+        .await?;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let embed_body = json!({
+        "model": "nomic-embed-text",
+        "embeddings": [vec![0.1_f32; 768]]
+    })
+    .to_string();
+    // Cross-Encoder scores: index 0 (discarded) gets 1.0 (< 3.0 threshold -> filtered out!), index 1 (active) gets 9.5
+    let rerank_body = json!({
+        "model": "qwen2.5:0.5b",
+        "response": "{\"scores\":[{\"index\":0,\"score\":1.0},{\"index\":1,\"score\":9.5}]}"
+    })
+    .to_string();
+
+    let ollama_server = thread::spawn(move || -> Result<(), std::io::Error> {
+        for body in [embed_body, rerank_body] {
+            let (mut stream, _) = listener.accept()?;
+            let mut buffer = [0_u8; 8192];
+            let _ = stream.read(&mut buffer)?;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes())?;
+        }
+        Ok(())
+    });
+
+    let (base_url, app_server) = spawn_app(pool, &format!("http://{address}")).await?;
+    let response = reqwest::Client::new()
+        .post(format!("{base_url}/memory/search"))
+        .json(&json!({
+            "project_id": "proyecto-A",
+            "query": "¿cuánto dura el TTL de Redis?",
+            "limit": 5
+        }))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    let results = response.json::<Vec<MemoryRecord>>().await?;
+
+    assert_eq!(
+        results.len(),
+        1,
+        "Cross-Encoder must filter out the discarded decision (score < 3.0) and keep only the active decision"
+    );
+    assert_eq!(results[0].id, active.id);
+    assert_eq!(results[0].id != discarded.id, true);
+
+    app_server.abort();
+    ollama_server
+        .join()
+        .map_err(|_| std::io::Error::other("mock Ollama panicked"))??;
+    Ok(())
+}

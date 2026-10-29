@@ -82,16 +82,62 @@ impl MemoryService {
             .generate_embedding(query)
             .await
             .map_err(|error| MemoryServiceError::Ollama(error.to_string()))?;
-        database::search_hybrid(
+
+        let requested_limit = limit.max(0) as usize;
+        let candidate_limit = limit.saturating_mul(3).clamp(10, 30);
+        let candidates = database::search_hybrid(
             &self.pool,
             project_id,
             query,
             &embedding,
-            limit,
+            candidate_limit,
             metadata.as_ref(),
         )
         .await
-        .map_err(|error| MemoryServiceError::Database(error.to_string()))
+        .map_err(|error| MemoryServiceError::Database(error.to_string()))?;
+
+        if candidates.len() <= 1 {
+            return Ok(candidates.into_iter().take(requested_limit).collect());
+        }
+
+        let doc_refs: Vec<&str> = candidates
+            .iter()
+            .map(|record| record.content.as_str())
+            .collect();
+
+        match self.ollama.rerank_documents(query, &doc_refs).await {
+            Ok(scores) if !scores.is_empty() => {
+                const MIN_RERANK_SCORE: f64 = 3.0;
+                let mut scored_candidates: Vec<(usize, f64, MemoryRecord)> = candidates
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(idx, record)| {
+                        let score = scores
+                            .iter()
+                            .find(|(scored_idx, _)| *scored_idx == idx)
+                            .map(|(_, s)| *s)?;
+                        if score >= MIN_RERANK_SCORE {
+                            Some((idx, score, record))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+
+                scored_candidates.sort_by(|a, b| {
+                    b.1.partial_cmp(&a.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+
+                Ok(scored_candidates
+                    .into_iter()
+                    .take(requested_limit)
+                    .map(|(_, _, record)| record)
+                    .collect())
+            }
+            Ok(_) | Err(_) => Ok(candidates.into_iter().take(requested_limit).collect()),
+        }
     }
 }
 
