@@ -1,6 +1,6 @@
 # Backlog: Vector Memory Agent API
 
-> Estado actual: Git inicializado, rama `feature/slice-7-documento-padre`. Slice 7 (Recuperación de Documento Padre) completado y verificado; todos los slices completados.
+> Estado actual: Git inicializado, rama `feature/slice-8-reranking`. Slice 8 (Re-ranking con Cross-Encoder fuera de la BD) completado y verificado; todos los slices completados.
 
 ## Slice 0: Infraestructura y Entorno
 
@@ -55,3 +55,10 @@
 - [x] Añadir migración `003_parent_document.sql` con columna `parent_id` e índice.
 - [x] Implementar fragmentación automática en `MemoryService::store` para resúmenes o textos de varios párrafos (`store_child_memory`), manteniendo ideas cortas como registro único.
 - [x] Agrupar candidatos por `COALESCE(parent_id, id)` en `search_hybrid` para devolver siempre el documento padre completo y sin duplicados.
+
+
+## Slice 8: Re-ranking con Cross-Encoder (Fuera de la BD)
+
+- [x] Implementar `OllamaClient::rerank_documents` contra `/api/generate` usando `qwen2.5:0.5b` (configurable con `OLLAMA_RERANK_MODEL`) y esquema JSON estructurado (`scores: [{index, score}]`).
+- [x] Orquestar búsqueda en 2 etapas en `MemoryService::search`: recuperar candidatos de `search_hybrid`, cortocircuitar cuando hay `<= 1` candidato, re-ordenar por score de Cross-Encoder y descartar candidatos con `score < 3.0` (ej. opciones descartadas o negaciones).
+- [x] Verificar con tests unitarios/HTTP y prueba en vivo contra `qwen2.5:0.5b`.
