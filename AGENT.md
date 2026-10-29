@@ -37,4 +37,4 @@ Aplicaremos una Arquitectura de Capas pragmática. El código fuente dentro de `
 **Regla de Dependencia:**
 Los handlers (`routes/`) dependen de `services/`. Los `services/` dependen de `domain/` y utilizan componentes de `infrastructure/`. `domain/` no depende de ninguna de las otras capas.
 
-Estado actual: repositorio Git inicializado, rama activa `feature/slice-3-persistencia-avanzada`. Slice 3 (Persistencia Avanzada) completado y verificado; Slice 4 (Orquestación y API) pendiente.
+Estado actual: repositorio Git inicializado, rama activa `feature/slice-4-api-axum`. Slice 4 (Orquestación y API) completado y verificado; Slice 5 (Adaptador de Agentes) pendiente.

@@ -1,6 +1,6 @@
 # Backlog: Vector Memory Agent API
 
-> Estado actual: Git inicializado, rama `feature/slice-3-persistencia-avanzada`. Slice 3 completado y verificado; Slice 4 pendiente.
+> Estado actual: Git inicializado, rama `feature/slice-4-api-axum`. Slice 4 completado y verificado; Slice 5 pendiente.
 
 ## Slice 0: Infraestructura y Entorno
 
@@ -33,11 +33,11 @@
 
 ## Slice 4: Orquestación y API (Axum)
 
-- [ ] Añadir `axum` y configurar el enrutador principal y estructura de capas (`routes/`, `services/`, `infrastructure/`).
-- [ ] Crear `AppState` para compartir el pool de `sqlx` y el cliente HTTP.
-- [ ] Implementar handler `POST /memory/store` validando que `project_id` exista.
-- [ ] Implementar handler `POST /memory/search`.
-- [ ] Escribir tests HTTP (mockeando Ollama).
+- [x] Añadir `axum` y configurar el enrutador principal y estructura de capas (`routes/`, `services/`, `infrastructure/`).
+- [x] Crear `AppState` para compartir el pool de `sqlx` y el cliente HTTP.
+- [x] Implementar handler `POST /memory/store` validando que `project_id` exista.
+- [x] Implementar handler `POST /memory/search`.
+- [x] Escribir tests HTTP (mockeando Ollama).
 
 ## Slice 5: Adaptador de Agentes (MCP / CLI)
 
