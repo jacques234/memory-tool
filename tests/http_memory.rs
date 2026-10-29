@@ -24,6 +24,12 @@ async fn http_pool() -> Result<PgPool, TestError> {
 
 fn mock_ollama() -> Result<(String, thread::JoinHandle<Result<(), std::io::Error>>), std::io::Error>
 {
+    mock_ollama_n(1)
+}
+
+fn mock_ollama_n(
+    expected_requests: usize,
+) -> Result<(String, thread::JoinHandle<Result<(), std::io::Error>>), std::io::Error> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
     let response_body = json!({
@@ -32,15 +38,17 @@ fn mock_ollama() -> Result<(String, thread::JoinHandle<Result<(), std::io::Error
     })
     .to_string();
     let server = thread::spawn(move || -> Result<(), std::io::Error> {
-        let (mut stream, _) = listener.accept()?;
-        let mut buffer = [0_u8; 4096];
-        let _ = stream.read(&mut buffer)?;
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            response_body.len(),
-            response_body
-        );
-        stream.write_all(response.as_bytes())?;
+        for _ in 0..expected_requests {
+            let (mut stream, _) = listener.accept()?;
+            let mut buffer = [0_u8; 4096];
+            let _ = stream.read(&mut buffer)?;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            stream.write_all(response.as_bytes())?;
+        }
         Ok(())
     });
     Ok((format!("http://{address}"), server))
@@ -243,6 +251,70 @@ async fn test_search_memory_endpoint_excludes_unrelated_and_rescues_keywords(
 
     app_server_2.abort();
     ollama_server_2
+        .join()
+        .map_err(|_| std::io::Error::other("mock Ollama panicked"))??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_store_multi_paragraph_summary_creates_children_and_search_returns_only_parent(
+) -> Result<(), TestError> {
+    let _guard = HTTP_DB_LOCK.lock().await;
+    let pool = http_pool().await?;
+    sqlx::query("TRUNCATE agent_memory").execute(&pool).await?;
+
+    // 1 parent embedding + 2 child paragraph embeddings + 1 search embedding = 4 Ollama calls
+    let (ollama_url, ollama_server) = mock_ollama_n(4)?;
+    let (base_url, app_server) = spawn_app(pool.clone(), &ollama_url).await?;
+    let client = reqwest::Client::new();
+
+    let summary = "Resumen de la sesión de arquitectura con el agente.\n\nDecisión tomada: El servicio de autenticación usará tokens JWT con rotación cada 15 minutos.";
+
+    let store_resp = client
+        .post(format!("{base_url}/memory/store"))
+        .json(&json!({
+            "project_id": "proyecto-A",
+            "content": summary,
+            "metadata": {"kind": "summary"}
+        }))
+        .send()
+        .await?;
+    assert_eq!(store_resp.status(), 201);
+    let stored_parent = store_resp.json::<MemoryRecord>().await?;
+    assert_eq!(stored_parent.content, summary);
+
+    let total_rows = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agent_memory")
+        .fetch_one(&pool)
+        .await?;
+    let child_rows =
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agent_memory WHERE parent_id = $1")
+            .bind(stored_parent.id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(total_rows, 3, "expected 1 parent + 2 child rows");
+    assert_eq!(child_rows, 2, "expected 2 child rows linked to parent");
+
+    let search_resp = client
+        .post(format!("{base_url}/memory/search"))
+        .json(&json!({
+            "project_id": "proyecto-A",
+            "query": "rotación de tokens JWT",
+            "limit": 10
+        }))
+        .send()
+        .await?;
+    assert_eq!(search_resp.status(), 200);
+    let results = search_resp.json::<Vec<MemoryRecord>>().await?;
+    assert_eq!(
+        results.len(),
+        1,
+        "search must return only the deduplicated parent"
+    );
+    assert_eq!(results[0].id, stored_parent.id);
+    assert_eq!(results[0].content, summary);
+
+    app_server.abort();
+    ollama_server
         .join()
         .map_err(|_| std::io::Error::other("mock Ollama panicked"))??;
     Ok(())

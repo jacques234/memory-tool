@@ -2,6 +2,7 @@ use crate::domain::models::MemoryRecord;
 use pgvector::Vector;
 use serde_json::Value;
 use sqlx::{postgres::PgRow, PgPool, Row};
+use uuid::Uuid;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -15,6 +16,28 @@ pub async fn store_memory(
     let row = sqlx::query(
         "INSERT INTO agent_memory (project_id, content, embedding, metadata) VALUES ($1, $2, $3, $4) RETURNING id, project_id, content, embedding, metadata",
     )
+    .bind(project_id)
+    .bind(content)
+    .bind(Vector::from(embedding.to_vec()))
+    .bind(metadata)
+    .fetch_one(pool)
+    .await?;
+
+    memory_from_row(row)
+}
+
+pub async fn store_child_memory(
+    pool: &PgPool,
+    parent_id: Uuid,
+    project_id: &str,
+    content: &str,
+    embedding: &[f32],
+    metadata: &Value,
+) -> Result<MemoryRecord, Error> {
+    let row = sqlx::query(
+        "INSERT INTO agent_memory (parent_id, project_id, content, embedding, metadata) VALUES ($1, $2, $3, $4, $5) RETURNING id, project_id, content, embedding, metadata",
+    )
+    .bind(parent_id)
     .bind(project_id)
     .bind(content)
     .bind(Vector::from(embedding.to_vec()))
@@ -66,22 +89,23 @@ pub async fn search_hybrid(
         ),
         semantic AS (
             SELECT
-                id,
-                ROW_NUMBER() OVER (ORDER BY embedding <=> $3) AS sem_rank,
-                (embedding <=> $3) AS distance
+                COALESCE(parent_id, id) AS id,
+                ROW_NUMBER() OVER (ORDER BY MIN(embedding <=> $3)) AS sem_rank,
+                MIN(embedding <=> $3) AS distance
             FROM agent_memory
             WHERE project_id = $1
               AND ($5::jsonb IS NULL OR metadata @> $5)
               AND (embedding <=> $3) <= $6
+            GROUP BY COALESCE(parent_id, id)
         ),
         lexical AS (
             SELECT
-                m.id,
+                COALESCE(m.parent_id, m.id) AS id,
                 ROW_NUMBER() OVER (
-                    ORDER BY ts_rank_cd(
+                    ORDER BY MAX(ts_rank_cd(
                         to_tsvector('spanish', m.content) || to_tsvector('simple', m.content),
                         p.ts_q
-                    ) DESC
+                    )) DESC
                 ) AS lex_rank
             FROM agent_memory m
             CROSS JOIN params p
@@ -89,6 +113,7 @@ pub async fn search_hybrid(
               AND ($5::jsonb IS NULL OR m.metadata @> $5)
               AND p.ts_q <> ''::tsquery
               AND (to_tsvector('spanish', m.content) || to_tsvector('simple', m.content)) @@ p.ts_q
+            GROUP BY COALESCE(m.parent_id, m.id)
         ),
         fused AS (
             SELECT

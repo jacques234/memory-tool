@@ -1,4 +1,6 @@
-use memory_tool::infrastructure::database::{search_hybrid, search_similar, store_memory};
+use memory_tool::infrastructure::database::{
+    search_hybrid, search_similar, store_child_memory, store_memory,
+};
 use serde_json::json;
 use sqlx::PgPool;
 
@@ -320,5 +322,71 @@ async fn test_search_hybrid_applies_time_weighted_decay(
         "La base de datos usa PostgreSQL 17."
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_search_hybrid_returns_parent_document_from_child_chunk_without_duplicates(
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let _guard = DB_LOCK.lock().await;
+    let pool = test_pool().await?;
+    sqlx::query("TRUNCATE agent_memory").execute(&pool).await?;
+
+    // Parent vector is diluted/distant from the specific query (distance = 1.0 > 0.48)
+    let mut diluted_parent_embedding = vec![0.0_f32; 768];
+    diluted_parent_embedding[0] = 1.0;
+
+    // Specific query vector matches the child chunks closely
+    let mut query_embedding = vec![0.0_f32; 768];
+    query_embedding[1] = 1.0;
+
+    let full_summary = "Resumen de sesión:\n\nSe configuró el pool de conexiones.\n\nDecisión: El timeout de Redis quedó en 15 segundos.";
+    let parent = store_memory(
+        &pool,
+        "proyecto-A",
+        full_summary,
+        &diluted_parent_embedding,
+        &json!({"type": "session_summary"}),
+    )
+    .await?;
+
+    // Two child chunks both match the query vector, to verify parent deduplication
+    store_child_memory(
+        &pool,
+        parent.id,
+        "proyecto-A",
+        "Se configuró el pool de conexiones.",
+        &query_embedding,
+        &json!({"type": "session_summary"}),
+    )
+    .await?;
+    store_child_memory(
+        &pool,
+        parent.id,
+        "proyecto-A",
+        "Decisión: El timeout de Redis quedó en 15 segundos.",
+        &query_embedding,
+        &json!({"type": "session_summary"}),
+    )
+    .await?;
+
+    // Query wording doesn't match parent lexically ("caché en memoria"), only via child vector
+    let results = search_hybrid(
+        &pool,
+        "proyecto-A",
+        "¿configuración de caché en memoria?",
+        &query_embedding,
+        10,
+        None,
+    )
+    .await?;
+
+    assert_eq!(
+        results.len(),
+        1,
+        "expected exactly 1 deduplicated parent record"
+    );
+    assert_eq!(results[0].id, parent.id);
+    assert_eq!(results[0].content, full_summary);
     Ok(())
 }

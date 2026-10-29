@@ -40,9 +40,32 @@ impl MemoryService {
             .await
             .map_err(|error| MemoryServiceError::Ollama(error.to_string()))?;
         let metadata = metadata.unwrap_or_else(|| serde_json::json!({}));
-        database::store_memory(&self.pool, project_id, content, &embedding, &metadata)
+        let parent = database::store_memory(&self.pool, project_id, content, &embedding, &metadata)
             .await
-            .map_err(|error| MemoryServiceError::Database(error.to_string()))
+            .map_err(|error| MemoryServiceError::Database(error.to_string()))?;
+
+        let chunks = split_into_chunks(content);
+        if chunks.len() >= 2 {
+            for chunk in chunks {
+                let chunk_embedding = self
+                    .ollama
+                    .generate_embedding(&chunk)
+                    .await
+                    .map_err(|error| MemoryServiceError::Ollama(error.to_string()))?;
+                database::store_child_memory(
+                    &self.pool,
+                    parent.id,
+                    project_id,
+                    &chunk,
+                    &chunk_embedding,
+                    &metadata,
+                )
+                .await
+                .map_err(|error| MemoryServiceError::Database(error.to_string()))?;
+            }
+        }
+
+        Ok(parent)
     }
 
     pub async fn search(
@@ -86,4 +109,39 @@ fn validate_text(text: &str, message: &'static str) -> Result<(), MemoryServiceE
         return Err(MemoryServiceError::InvalidInput(message));
     }
     Ok(())
+}
+
+fn split_into_chunks(content: &str) -> Vec<String> {
+    let normalized = content.replace("\r\n", "\n");
+    let raw_paragraphs: Vec<&str> = if normalized.contains("\n\n") {
+        normalized.split("\n\n").collect()
+    } else if normalized.len() > 300 && normalized.contains('\n') {
+        normalized.lines().collect()
+    } else {
+        vec![normalized.as_str()]
+    };
+
+    let mut chunks = Vec::new();
+    for paragraph in raw_paragraphs {
+        let trimmed = paragraph.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() <= 400 {
+            chunks.push(trimmed.to_string());
+        } else {
+            let mut current = String::new();
+            for sentence in trimmed.split_inclusive(". ") {
+                if !current.is_empty() && current.len() + sentence.len() > 400 {
+                    chunks.push(current.trim().to_string());
+                    current.clear();
+                }
+                current.push_str(sentence);
+            }
+            if !current.trim().is_empty() {
+                chunks.push(current.trim().to_string());
+            }
+        }
+    }
+    chunks
 }
