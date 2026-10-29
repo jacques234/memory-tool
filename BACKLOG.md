@@ -1,6 +1,6 @@
 # Backlog: Vector Memory Agent API
 
-> Estado actual: Git inicializado, rama `feature/slice-0-infraestructura`. Slice 0 completado y verificado; Slice 1 pendiente.
+> Estado actual: Git inicializado, rama `feature/slice-1-cliente-ollama`. Slice 1 completado y verificado; Slice 2 pendiente.
 
 ## Slice 0: Infraestructura y Entorno
 
@@ -11,10 +11,10 @@
 
 ## Slice 1: Cliente Ollama (Rust)
 
-- [ ] Configurar `Cargo.toml` con `reqwest`, `tokio`, `serde`, `serde_json`.
-- [ ] Escribir test fallido: `test_generate_embedding_returns_vector`.
-- [ ] Implementar función `generate_embedding(text: &str) -> Result<Vec<f32>, Error>`.
-- [ ] Pasar el test conectando a la API real/mock de Ollama.
+- [x] Configurar `Cargo.toml` con `reqwest`, `tokio`, `serde`, `serde_json`.
+- [x] Escribir test fallido: `test_generate_embedding_returns_vector`.
+- [x] Implementar función `generate_embedding(text: &str) -> Result<Vec<f32>, Error>`.
+- [x] Pasar el test conectando a la API real/mock de Ollama.
 
 ## Slice 2: Capa de Persistencia Base (Vectores Crudos)
 
