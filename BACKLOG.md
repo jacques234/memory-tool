@@ -1,6 +1,6 @@
 # Backlog: Vector Memory Agent API
 
-> Estado actual: Git inicializado, rama `feature/slice-5-adaptador-agentes`. Slice 4 completado y verificado; Slice 5 pendiente.
+> Estado actual: Git inicializado, rama `feature/slice-5-adaptador-agentes`. Slice 5 completado y verificado; todos los slices completados.
 
 ## Slice 0: Infraestructura y Entorno
 
@@ -41,5 +41,5 @@
 
 ## Slice 5: Adaptador de Agentes (MCP / CLI)
 
-- [ ] Generar archivo `openapi.json` o manifiesto MCP.
-- [ ] Documentar el payload exacto de entrada y salida para configuración de herramientas en Claude, Cursor o Kiro.
+- [x] Generar archivo `openapi.json` o manifiesto MCP.
+- [x] Documentar el payload exacto de entrada y salida para configuración de herramientas en Claude, Cursor o Kiro.

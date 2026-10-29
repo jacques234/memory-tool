@@ -31,10 +31,12 @@ Aplicaremos una Arquitectura de Capas pragmática. El código fuente dentro de `
 - `infrastructure/`:
   - `database.rs`: Configuración del pool de `sqlx`.
   - `ollama_client.rs`: Cliente HTTP (`reqwest`) que actúa como adaptador para el contenedor de Ollama.
+  - `memory_api_client.rs`: Cliente HTTP (`reqwest`) de la propia API REST, usado por el adaptador MCP.
+- `mcp/`: Servidor MCP (stdio, JSON-RPC) que expone las herramientas `memory_store` y `memory_search` llamando a la API HTTP. Su binario es `src/bin/memory_mcp.rs`.
 - `domain/`: Contiene las estructuras de datos puras (models) y definiciones de errores (`error.rs`).
   - `models.rs`: Structs como `MemoryRecord`, `SearchQuery`, etc.
 
 **Regla de Dependencia:**
 Los handlers (`routes/`) dependen de `services/`. Los `services/` dependen de `domain/` y utilizan componentes de `infrastructure/`. `domain/` no depende de ninguna de las otras capas.
 
-Estado actual: repositorio Git inicializado, rama activa `feature/slice-5-adaptador-agentes`. Slice 4 (Orquestación y API) completado y verificado; Slice 5 (Adaptador de Agentes) pendiente.
+Estado actual: repositorio Git inicializado, rama activa `feature/slice-5-adaptador-agentes`. Slice 5 (Adaptador de Agentes) completado y verificado; todos los slices del backlog completados.
