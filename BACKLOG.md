@@ -1,6 +1,6 @@
 # Backlog: Vector Memory Agent API
 
-> Estado actual: Git inicializado, rama `feature/slice-6-busqueda-hibrida`. Slice 6 (Búsqueda Híbrida) completado y verificado; todos los slices completados.
+> Estado actual: Git inicializado, rama `feature/slice-7-documento-padre`. Slice 7 (Recuperación de Documento Padre) completado y verificado; todos los slices completados.
 
 ## Slice 0: Infraestructura y Entorno
 
@@ -49,3 +49,9 @@
 - [x] Añadir migración `002_hybrid_search.sql` con índice GIN de texto completo (`spanish` + `simple`).
 - [x] Implementar `search_hybrid` combinando similitud vectorial (`<= 0.48`), coincidencia léxica (`ts_rank_cd`) y decaimiento temporal (`Time-Weighted Decay`, vida media 30 días) mediante Reciprocal Rank Fusion (RRF).
 - [x] Conectar `MemoryService::search` a `search_hybrid` y verificar con tests de persistencia y HTTP.
+
+## Slice 7: Recuperación de Documento Padre (Parent-Document Retrieval)
+
+- [x] Añadir migración `003_parent_document.sql` con columna `parent_id` e índice.
+- [x] Implementar fragmentación automática en `MemoryService::store` para resúmenes o textos de varios párrafos (`store_child_memory`), manteniendo ideas cortas como registro único.
+- [x] Agrupar candidatos por `COALESCE(parent_id, id)` en `search_hybrid` para devolver siempre el documento padre completo y sin duplicados.

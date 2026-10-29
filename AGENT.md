@@ -39,4 +39,4 @@ Aplicaremos una Arquitectura de Capas pragmática. El código fuente dentro de `
 **Regla de Dependencia:**
 Los handlers (`routes/`) dependen de `services/`. Los `services/` dependen de `domain/` y utilizan componentes de `infrastructure/`. `domain/` no depende de ninguna de las otras capas.
 
-Estado actual: repositorio Git inicializado, rama activa `feature/slice-6-busqueda-hibrida`. Slice 6 (Búsqueda Híbrida) completado y verificado; todos los slices del backlog completados.
+Estado actual: repositorio Git inicializado, rama activa `feature/slice-7-documento-padre`. Slice 7 (Recuperación de Documento Padre) completado y verificado; todos los slices del backlog completados.
