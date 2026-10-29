@@ -32,11 +32,14 @@ services:
   memory_api:
     image: rust:1-bookworm
     working_dir: /app
-    command: sleep infinity
+    command: cargo run
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-memory}:${POSTGRES_PASSWORD:-memory}@postgres:5432/${POSTGRES_DB:-memory}
       TEST_DATABASE_URL: postgresql://${POSTGRES_USER:-memory}:${POSTGRES_PASSWORD:-memory}@postgres:5432/memory_test
+      TEST_HTTP_DATABASE_URL: postgresql://${POSTGRES_USER:-memory}:${POSTGRES_PASSWORD:-memory}@postgres:5432/memory_http_test
       OLLAMA_HOST: http://ollama:11434
+    ports:
+      - "127.0.0.1:${API_PORT:-3000}:3000"
     volumes:
       - .:/app
     depends_on:

@@ -1,0 +1,182 @@
+use memory_tool::{
+    domain::models::MemoryRecord,
+    infrastructure::{database::store_memory, ollama_client::OllamaClient},
+    router, AppState,
+};
+use serde_json::json;
+use sqlx::PgPool;
+use std::{
+    io::{Read, Write},
+    net::TcpListener,
+    thread,
+};
+use tokio::task::JoinHandle;
+
+static HTTP_DB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+type TestError = Box<dyn std::error::Error + Send + Sync>;
+
+async fn http_pool() -> Result<PgPool, TestError> {
+    let pool = PgPool::connect(env!("TEST_HTTP_DATABASE_URL")).await?;
+    sqlx::migrate!("./migrations").run(&pool).await?;
+    Ok(pool)
+}
+
+fn mock_ollama() -> Result<(String, thread::JoinHandle<Result<(), std::io::Error>>), std::io::Error>
+{
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let response_body = json!({
+        "model": "nomic-embed-text",
+        "embeddings": [vec![0.1_f32; 768]]
+    })
+    .to_string();
+    let server = thread::spawn(move || -> Result<(), std::io::Error> {
+        let (mut stream, _) = listener.accept()?;
+        let mut buffer = [0_u8; 4096];
+        let _ = stream.read(&mut buffer)?;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            response_body.len(),
+            response_body
+        );
+        stream.write_all(response.as_bytes())?;
+        Ok(())
+    });
+    Ok((format!("http://{address}"), server))
+}
+
+async fn spawn_app(pool: PgPool, ollama_url: &str) -> Result<(String, JoinHandle<()>), TestError> {
+    let state = AppState::new(pool, OllamaClient::new(ollama_url)?);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router(state)).await;
+    });
+    Ok((format!("http://{address}"), server))
+}
+
+#[tokio::test]
+async fn test_store_memory_endpoint() -> Result<(), TestError> {
+    let _guard = HTTP_DB_LOCK.lock().await;
+    let pool = http_pool().await?;
+    sqlx::query("TRUNCATE agent_memory").execute(&pool).await?;
+    let (ollama_url, ollama_server) = mock_ollama()?;
+    let (base_url, app_server) = spawn_app(pool.clone(), &ollama_url).await?;
+
+    let response = reqwest::Client::new()
+        .post(format!("{base_url}/memory/store"))
+        .json(&json!({
+            "project_id": "proyecto-A",
+            "content": "hello",
+            "metadata": {"source": "notes"}
+        }))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 201);
+    let record = response.json::<MemoryRecord>().await?;
+    assert_eq!(record.project_id, "proyecto-A");
+    assert_eq!(record.content, "hello");
+    assert_eq!(record.embedding.len(), 768);
+    assert_eq!(record.metadata, json!({"source": "notes"}));
+
+    let stored_content =
+        sqlx::query_scalar::<_, String>("SELECT content FROM agent_memory WHERE id = $1")
+            .bind(record.id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(stored_content, "hello");
+
+    app_server.abort();
+    ollama_server
+        .join()
+        .map_err(|_| std::io::Error::other("mock Ollama panicked"))??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_search_memory_endpoint() -> Result<(), TestError> {
+    let _guard = HTTP_DB_LOCK.lock().await;
+    let pool = http_pool().await?;
+    sqlx::query("TRUNCATE agent_memory").execute(&pool).await?;
+
+    let embedding = vec![0.1_f32; 768];
+    store_memory(
+        &pool,
+        "proyecto-A",
+        "matching",
+        &embedding,
+        &json!({"source": "notes", "lang": "es"}),
+    )
+    .await?;
+    store_memory(
+        &pool,
+        "proyecto-A",
+        "nonmatching",
+        &embedding,
+        &json!({"source": "documents"}),
+    )
+    .await?;
+    store_memory(
+        &pool,
+        "proyecto-B",
+        "other-project",
+        &embedding,
+        &json!({"source": "notes"}),
+    )
+    .await?;
+
+    let (ollama_url, ollama_server) = mock_ollama()?;
+    let (base_url, app_server) = spawn_app(pool, &ollama_url).await?;
+    let response = reqwest::Client::new()
+        .post(format!("{base_url}/memory/search"))
+        .json(&json!({
+            "project_id": "proyecto-A",
+            "query": "hello",
+            "limit": 10,
+            "metadata": {"source": "notes"}
+        }))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    let records = response.json::<Vec<MemoryRecord>>().await?;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].content, "matching");
+    assert_eq!(records[0].embedding.len(), 768);
+
+    app_server.abort();
+    ollama_server
+        .join()
+        .map_err(|_| std::io::Error::other("mock Ollama panicked"))??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_empty_project_id_returns_bad_request() -> Result<(), TestError> {
+    let _guard = HTTP_DB_LOCK.lock().await;
+    let pool = http_pool().await?;
+    sqlx::query("TRUNCATE agent_memory").execute(&pool).await?;
+    let (base_url, app_server) = spawn_app(pool.clone(), "http://127.0.0.1:9").await?;
+    let client = reqwest::Client::new();
+
+    let store_response = client
+        .post(format!("{base_url}/memory/store"))
+        .json(&json!({"project_id": " ", "content": "hello"}))
+        .send()
+        .await?;
+    assert_eq!(store_response.status(), 400);
+
+    let search_response = client
+        .post(format!("{base_url}/memory/search"))
+        .json(&json!({"project_id": "", "query": "hello"}))
+        .send()
+        .await?;
+    assert_eq!(search_response.status(), 400);
+
+    let count = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agent_memory")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(count, 0);
+    app_server.abort();
+    Ok(())
+}
