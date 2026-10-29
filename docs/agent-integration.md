@@ -54,6 +54,7 @@ All three clients use the same `mcpServers` shape.
 | Claude Code | `.mcp.json` at the project root, or run `claude mcp add memory-tool -- docker compose -f C:/Tools/memory-tool/docker-compose.yml exec -T memory_api /app/target/debug/memory_mcp`. |
 | Cursor | `.cursor/mcp.json` in the project, or `~/.cursor/mcp.json` for every project. |
 | Kiro | `.kiro/settings/mcp.json` in the workspace, or `~/.kiro/settings/mcp.json` for the user. Kiro also accepts `"disabled": false` and `"autoApprove": ["memory_search"]` per server. |
+| Kimi Code | `.kimi-code/mcp.json` in the project, or `~/.kimi-code/mcp.json` for every project. Start a new session, trust the workspace when prompted, and use `/mcp` to check the connection. |
 
 ## 3. Tools
 

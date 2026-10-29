@@ -1,4 +1,4 @@
-use memory_tool::infrastructure::database::{search_similar, store_memory};
+use memory_tool::infrastructure::database::{search_hybrid, search_similar, store_memory};
 use serde_json::json;
 use sqlx::PgPool;
 
@@ -126,5 +126,114 @@ async fn test_search_filters_by_metadata() -> Result<(), Box<dyn std::error::Err
     .await?;
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].content, "matching");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_search_hybrid_excludes_distant_unrelated_records(
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let _guard = DB_LOCK.lock().await;
+    let pool = test_pool().await?;
+    sqlx::query("TRUNCATE agent_memory").execute(&pool).await?;
+
+    let mut db_embedding = vec![0.0_f32; 768];
+    db_embedding[0] = 1.0;
+    let mut dog_query_embedding = vec![0.0_f32; 768];
+    dog_query_embedding[1] = 1.0;
+
+    store_memory(
+        &pool,
+        "mi-proyecto",
+        "La base de datos de producción corre en el puerto 5432 y usa PostgreSQL 17.",
+        &db_embedding,
+        &json!({"categoria": "infraestructura"}),
+    )
+    .await?;
+
+    let results = search_hybrid(
+        &pool,
+        "mi-proyecto",
+        "¿perro?",
+        &dog_query_embedding,
+        5,
+        None,
+    )
+    .await?;
+    assert!(
+        results.is_empty(),
+        "expected no results for unrelated query, got: {results:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_search_hybrid_boosts_and_rescues_keyword_matches(
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let _guard = DB_LOCK.lock().await;
+    let pool = test_pool().await?;
+    sqlx::query("TRUNCATE agent_memory").execute(&pool).await?;
+
+    let mut query_embedding = vec![0.0_f32; 768];
+    query_embedding[0] = 1.0;
+
+    let mut dual_embedding = vec![0.0_f32; 768];
+    dual_embedding[0] = 0.8;
+    dual_embedding[1] = 0.6;
+
+    let mut distant_embedding = vec![0.0_f32; 768];
+    distant_embedding[2] = 1.0;
+
+    store_memory(
+        &pool,
+        "proyecto-A",
+        "El servidor principal procesa solicitudes web.",
+        &query_embedding,
+        &json!({"source": "notes"}),
+    )
+    .await?;
+    store_memory(
+        &pool,
+        "proyecto-A",
+        "La base de datos usa PostgreSQL en el puerto 5432.",
+        &dual_embedding,
+        &json!({"source": "notes"}),
+    )
+    .await?;
+    store_memory(
+        &pool,
+        "proyecto-A",
+        "Regla de firewall: abrir puerto 5432 TCP.",
+        &distant_embedding,
+        &json!({"source": "notes"}),
+    )
+    .await?;
+    store_memory(
+        &pool,
+        "proyecto-B",
+        "puerto 5432 en otro proyecto",
+        &query_embedding,
+        &json!({"source": "notes"}),
+    )
+    .await?;
+
+    let results = search_hybrid(
+        &pool,
+        "proyecto-A",
+        "¿qué puerto 5432 usamos?",
+        &query_embedding,
+        10,
+        Some(&json!({"source": "notes"})),
+    )
+    .await?;
+
+    assert_eq!(results.len(), 3);
+    assert_eq!(
+        results[0].content,
+        "La base de datos usa PostgreSQL en el puerto 5432."
+    );
+    assert!(results
+        .iter()
+        .any(|r| r.content == "Regla de firewall: abrir puerto 5432 TCP."));
+    assert!(results.iter().all(|r| r.project_id == "proyecto-A"));
     Ok(())
 }

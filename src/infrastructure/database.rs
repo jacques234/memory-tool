@@ -25,6 +25,8 @@ pub async fn store_memory(
     memory_from_row(row)
 }
 
+const MAX_COSINE_DISTANCE: f64 = 0.48;
+
 pub async fn search_similar(
     pool: &PgPool,
     project_id: &str,
@@ -39,6 +41,76 @@ pub async fn search_similar(
     .bind(Vector::from(embedding.to_vec()))
     .bind(limit)
     .bind(metadata_filter)
+    .fetch_all(pool)
+    .await?;
+
+    rows.into_iter().map(memory_from_row).collect()
+}
+
+pub async fn search_hybrid(
+    pool: &PgPool,
+    project_id: &str,
+    query_text: &str,
+    embedding: &[f32],
+    limit: i64,
+    metadata_filter: Option<&Value>,
+) -> Result<Vec<MemoryRecord>, Error> {
+    let rows = sqlx::query(
+        r#"
+        WITH params AS (
+            SELECT CASE
+                WHEN plainto_tsquery('spanish', $2)::text <> ''
+                    THEN replace(plainto_tsquery('spanish', $2)::text, ' & ', ' | ')::tsquery
+                ELSE replace(plainto_tsquery('simple', $2)::text, ' & ', ' | ')::tsquery
+            END AS ts_q
+        ),
+        semantic AS (
+            SELECT
+                id,
+                ROW_NUMBER() OVER (ORDER BY embedding <=> $3) AS sem_rank,
+                (embedding <=> $3) AS distance
+            FROM agent_memory
+            WHERE project_id = $1
+              AND ($5::jsonb IS NULL OR metadata @> $5)
+              AND (embedding <=> $3) <= $6
+        ),
+        lexical AS (
+            SELECT
+                m.id,
+                ROW_NUMBER() OVER (
+                    ORDER BY ts_rank_cd(
+                        to_tsvector('spanish', m.content) || to_tsvector('simple', m.content),
+                        p.ts_q
+                    ) DESC
+                ) AS lex_rank
+            FROM agent_memory m
+            CROSS JOIN params p
+            WHERE m.project_id = $1
+              AND ($5::jsonb IS NULL OR m.metadata @> $5)
+              AND p.ts_q <> ''::tsquery
+              AND (to_tsvector('spanish', m.content) || to_tsvector('simple', m.content)) @@ p.ts_q
+        ),
+        fused AS (
+            SELECT
+                COALESCE(s.id, l.id) AS id,
+                COALESCE(1.0 / (60.0 + s.sem_rank), 0.0) + COALESCE(1.0 / (60.0 + l.lex_rank), 0.0) AS rrf_score,
+                s.distance
+            FROM semantic s
+            FULL OUTER JOIN lexical l ON s.id = l.id
+        )
+        SELECT m.id, m.project_id, m.content, m.embedding, m.metadata
+        FROM fused f
+        JOIN agent_memory m ON m.id = f.id
+        ORDER BY f.rrf_score DESC, f.distance ASC NULLS LAST
+        LIMIT $4
+        "#,
+    )
+    .bind(project_id)
+    .bind(query_text)
+    .bind(Vector::from(embedding.to_vec()))
+    .bind(limit)
+    .bind(metadata_filter)
+    .bind(MAX_COSINE_DISTANCE)
     .fetch_all(pool)
     .await?;
 

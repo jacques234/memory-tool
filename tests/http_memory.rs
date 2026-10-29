@@ -180,3 +180,70 @@ async fn test_empty_project_id_returns_bad_request() -> Result<(), TestError> {
     app_server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn test_search_memory_endpoint_excludes_unrelated_and_rescues_keywords(
+) -> Result<(), TestError> {
+    let _guard = HTTP_DB_LOCK.lock().await;
+    let pool = http_pool().await?;
+    sqlx::query("TRUNCATE agent_memory").execute(&pool).await?;
+
+    // Orthogonal to mock_ollama's vec![0.1; 768]: dot product is 0.1 - 0.1 = 0.0 -> cosine distance 1.0 > 0.48
+    let mut orthogonal = vec![0.0_f32; 768];
+    orthogonal[0] = 1.0;
+    orthogonal[1] = -1.0;
+
+    store_memory(
+        &pool,
+        "mi-proyecto",
+        "La base de datos de producción corre en el puerto 5432 y usa PostgreSQL 17.",
+        &orthogonal,
+        &json!({"categoria": "infraestructura"}),
+    )
+    .await?;
+
+    let (ollama_url, ollama_server) = mock_ollama()?;
+    let (base_url, app_server) = spawn_app(pool.clone(), &ollama_url).await?;
+    let client = reqwest::Client::new();
+
+    let unrelated = client
+        .post(format!("{base_url}/memory/search"))
+        .json(&json!({
+            "project_id": "mi-proyecto",
+            "query": "¿perro?",
+            "limit": 5
+        }))
+        .send()
+        .await?;
+    assert_eq!(unrelated.status(), 200);
+    let unrelated_records = unrelated.json::<Vec<MemoryRecord>>().await?;
+    assert!(unrelated_records.is_empty());
+
+    ollama_server
+        .join()
+        .map_err(|_| std::io::Error::other("mock Ollama panicked"))??;
+    app_server.abort();
+
+    let (ollama_url_2, ollama_server_2) = mock_ollama()?;
+    let (base_url_2, app_server_2) = spawn_app(pool, &ollama_url_2).await?;
+
+    let lexical = client
+        .post(format!("{base_url_2}/memory/search"))
+        .json(&json!({
+            "project_id": "mi-proyecto",
+            "query": "PostgreSQL 17",
+            "limit": 5
+        }))
+        .send()
+        .await?;
+    assert_eq!(lexical.status(), 200);
+    let lexical_records = lexical.json::<Vec<MemoryRecord>>().await?;
+    assert_eq!(lexical_records.len(), 1);
+    assert!(lexical_records[0].content.contains("PostgreSQL 17"));
+
+    app_server_2.abort();
+    ollama_server_2
+        .join()
+        .map_err(|_| std::io::Error::other("mock Ollama panicked"))??;
+    Ok(())
+}

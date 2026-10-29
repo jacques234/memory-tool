@@ -59,9 +59,16 @@ impl MemoryService {
             .generate_embedding(query)
             .await
             .map_err(|error| MemoryServiceError::Ollama(error.to_string()))?;
-        database::search_similar(&self.pool, project_id, &embedding, limit, metadata.as_ref())
-            .await
-            .map_err(|error| MemoryServiceError::Database(error.to_string()))
+        database::search_hybrid(
+            &self.pool,
+            project_id,
+            query,
+            &embedding,
+            limit,
+            metadata.as_ref(),
+        )
+        .await
+        .map_err(|error| MemoryServiceError::Database(error.to_string()))
     }
 }
 
