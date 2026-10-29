@@ -37,4 +37,4 @@ Aplicaremos una Arquitectura de Capas pragmática. El código fuente dentro de `
 **Regla de Dependencia:**
 Los handlers (`routes/`) dependen de `services/`. Los `services/` dependen de `domain/` y utilizan componentes de `infrastructure/`. `domain/` no depende de ninguna de las otras capas.
 
-Estado actual: repositorio Git inicializado, rama activa `feature/slice-2-persistencia-base`. Slice 2 (Capa de Persistencia Base) completado y verificado; Slice 3 (Persistencia Avanzada) pendiente.
+Estado actual: repositorio Git inicializado, rama activa `feature/slice-3-persistencia-avanzada`. Slice 3 (Persistencia Avanzada) completado y verificado; Slice 4 (Orquestación y API) pendiente.

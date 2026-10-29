@@ -1,6 +1,6 @@
 # Backlog: Vector Memory Agent API
 
-> Estado actual: Git inicializado, rama `feature/slice-2-persistencia-base`. Slice 2 completado y verificado; Slice 3 pendiente.
+> Estado actual: Git inicializado, rama `feature/slice-3-persistencia-avanzada`. Slice 3 completado y verificado; Slice 4 pendiente.
 
 ## Slice 0: Infraestructura y Entorno
 
@@ -26,10 +26,10 @@
 
 ## Slice 3: Persistencia Avanzada (Namespaces por Proyecto)
 
-- [ ] Escribir test fallido: `test_search_filters_by_project_id` (debe recuperar vectores de 'proyecto-A' e ignorar los más cercanos si son de 'proyecto-B').
-- [ ] Modificar `store_memory` para requerir el parámetro `project_id`.
-- [ ] Modificar `search_similar` para incluir la cláusula `WHERE project_id = $1` antes del cálculo de distancia vectorial.
-- [ ] Implementar filtrado opcional por claves dentro de la columna `JSONB` `metadata`.
+- [x] Escribir test fallido: `test_search_filters_by_project_id` (debe recuperar vectores de 'proyecto-A' e ignorar los más cercanos si son de 'proyecto-B').
+- [x] Modificar `store_memory` para requerir el parámetro `project_id`.
+- [x] Modificar `search_similar` para incluir la cláusula `WHERE project_id = $1` antes del cálculo de distancia vectorial.
+- [x] Implementar filtrado opcional por claves dentro de la columna `JSONB` `metadata`.
 
 ## Slice 4: Orquestación y API (Axum)
 
