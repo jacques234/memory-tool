@@ -1,6 +1,6 @@
 # Backlog: Vector Memory Agent API
 
-> Estado actual: Git inicializado, rama `feature/slice-4-api-axum`. Slice 4 completado y verificado; Slice 5 pendiente.
+> Estado actual: Git inicializado, rama `feature/slice-5-adaptador-agentes`. Slice 4 completado y verificado; Slice 5 pendiente.
 
 ## Slice 0: Infraestructura y Entorno
 
