@@ -101,7 +101,10 @@ pub async fn search_hybrid(
         SELECT m.id, m.project_id, m.content, m.embedding, m.metadata
         FROM fused f
         JOIN agent_memory m ON m.id = f.id
-        ORDER BY f.rrf_score DESC, f.distance ASC NULLS LAST
+        ORDER BY
+            (f.rrf_score + (0.005 / (1.0 + GREATEST(EXTRACT(EPOCH FROM (now() - m.created_at)) / 86400.0, 0.0) / 30.0))) DESC,
+            f.distance ASC NULLS LAST,
+            m.created_at DESC
         LIMIT $4
         "#,
     )

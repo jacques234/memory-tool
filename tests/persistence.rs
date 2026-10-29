@@ -237,3 +237,88 @@ async fn test_search_hybrid_boosts_and_rescues_keyword_matches(
     assert!(results.iter().all(|r| r.project_id == "proyecto-A"));
     Ok(())
 }
+
+#[tokio::test]
+async fn test_search_hybrid_applies_time_weighted_decay(
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let _guard = DB_LOCK.lock().await;
+    let pool = test_pool().await?;
+    sqlx::query("TRUNCATE agent_memory").execute(&pool).await?;
+
+    let mut query_embedding = vec![0.0_f32; 768];
+    query_embedding[0] = 1.0;
+
+    // Slightly further vector so without time decay the old record would rank #1
+    let mut recent_embedding = vec![0.0_f32; 768];
+    recent_embedding[0] = 0.98;
+    recent_embedding[1] = 0.19;
+
+    let old_record = store_memory(
+        &pool,
+        "proyecto-A",
+        "La API escucha en el puerto 3000.",
+        &query_embedding,
+        &json!({"topic": "port"}),
+    )
+    .await?;
+
+    sqlx::query("UPDATE agent_memory SET created_at = now() - interval '60 days' WHERE id = $1")
+        .bind(old_record.id)
+        .execute(&pool)
+        .await?;
+
+    store_memory(
+        &pool,
+        "proyecto-A",
+        "La API escucha en el puerto 8088.",
+        &recent_embedding,
+        &json!({"topic": "port"}),
+    )
+    .await?;
+
+    let results = search_hybrid(
+        &pool,
+        "proyecto-A",
+        "¿en qué puerto escucha la API?",
+        &query_embedding,
+        5,
+        None,
+    )
+    .await?;
+
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].content, "La API escucha en el puerto 8088.");
+    assert_eq!(results[1].content, "La API escucha en el puerto 3000.");
+
+    // Verify an old memory with no newer competitor is still returned first
+    sqlx::query("TRUNCATE agent_memory").execute(&pool).await?;
+    let lone_old = store_memory(
+        &pool,
+        "proyecto-A",
+        "La base de datos usa PostgreSQL 17.",
+        &query_embedding,
+        &json!({}),
+    )
+    .await?;
+    sqlx::query("UPDATE agent_memory SET created_at = now() - interval '180 days' WHERE id = $1")
+        .bind(lone_old.id)
+        .execute(&pool)
+        .await?;
+
+    let lone_results = search_hybrid(
+        &pool,
+        "proyecto-A",
+        "¿qué base de datos usamos?",
+        &query_embedding,
+        5,
+        None,
+    )
+    .await?;
+    assert_eq!(lone_results.len(), 1);
+    assert_eq!(
+        lone_results[0].content,
+        "La base de datos usa PostgreSQL 17."
+    );
+
+    Ok(())
+}
