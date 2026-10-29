@@ -7,13 +7,15 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 pub async fn store_memory(
     pool: &PgPool,
+    project_id: &str,
     content: &str,
     embedding: &[f32],
     metadata: &Value,
 ) -> Result<MemoryRecord, Error> {
     let row = sqlx::query(
-        "INSERT INTO agent_memory (project_id, content, embedding, metadata) VALUES ('default', $1, $2, $3) RETURNING id, project_id, content, embedding, metadata",
+        "INSERT INTO agent_memory (project_id, content, embedding, metadata) VALUES ($1, $2, $3, $4) RETURNING id, project_id, content, embedding, metadata",
     )
+    .bind(project_id)
     .bind(content)
     .bind(Vector::from(embedding.to_vec()))
     .bind(metadata)
@@ -25,14 +27,18 @@ pub async fn store_memory(
 
 pub async fn search_similar(
     pool: &PgPool,
+    project_id: &str,
     embedding: &[f32],
     limit: i64,
+    metadata_filter: Option<&Value>,
 ) -> Result<Vec<MemoryRecord>, Error> {
     let rows = sqlx::query(
-        "SELECT id, project_id, content, embedding, metadata FROM agent_memory ORDER BY embedding <=> $1 LIMIT $2",
+        "SELECT id, project_id, content, embedding, metadata FROM agent_memory WHERE project_id = $1 AND ($4::jsonb IS NULL OR metadata @> $4) ORDER BY embedding <=> $2 LIMIT $3",
     )
+    .bind(project_id)
     .bind(Vector::from(embedding.to_vec()))
     .bind(limit)
+    .bind(metadata_filter)
     .fetch_all(pool)
     .await?;
 
