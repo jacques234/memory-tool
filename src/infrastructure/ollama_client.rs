@@ -124,15 +124,10 @@ async fn rerank_documents_with_client(
     }
 
     let prompt = format!(
-        "You are a technical relevance and truthfulness reranker.\n\
-Score each candidate document from 0.0 to 10.0 for the given query:\n\
-- 8.0 to 10.0: Directly answers the query with an active, accepted technical fact or decision.\n\
-- 3.0 to 7.9: Partially relevant technical context.\n\
-- 0.0 to 2.9: Irrelevant to the query, or states that the option/technology was discarded, rejected, or not used (\"descartamos\", \"no usamos\", \"se rechazó\").\n\n\
-Query: {query}\n\n\
-Candidates:\n\
+        "Score each candidate 0 to 10 for the query (9=active answer, 0=discarded/rejected or unrelated).\n\
+Query: {query}\n\
 {candidates_block}\
-Return JSON matching the schema with one {{index, score}} entry per candidate."
+Return JSON with scores for each index."
     );
 
     let response = client
@@ -143,7 +138,7 @@ Return JSON matching the schema with one {{index, score}} entry per candidate."
             "stream": false,
             "options": {
                 "temperature": 0.0,
-                "num_predict": 256
+                "num_predict": 64
             },
             "format": {
                 "type": "object",

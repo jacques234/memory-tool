@@ -78,14 +78,21 @@ pub async fn search_hybrid(
     limit: i64,
     metadata_filter: Option<&Value>,
 ) -> Result<Vec<MemoryRecord>, Error> {
+    let cleaned_query = clean_lexical_query(query_text);
     let rows = sqlx::query(
         r#"
         WITH params AS (
-            SELECT CASE
-                WHEN plainto_tsquery('spanish', $2)::text <> ''
-                    THEN replace(plainto_tsquery('spanish', $2)::text, ' & ', ' | ')::tsquery
-                ELSE replace(plainto_tsquery('simple', $2)::text, ' & ', ' | ')::tsquery
-            END AS ts_q
+            SELECT
+                CASE
+                    WHEN plainto_tsquery('spanish', $2)::text <> ''
+                        THEN replace(plainto_tsquery('spanish', $2)::text, ' & ', ' | ')::tsquery
+                    ELSE replace(plainto_tsquery('simple', $2)::text, ' & ', ' | ')::tsquery
+                END AS ts_q_or,
+                CASE
+                    WHEN plainto_tsquery('spanish', $2)::text <> ''
+                        THEN plainto_tsquery('spanish', $2)
+                    ELSE plainto_tsquery('simple', $2)
+                END AS ts_q_and
         ),
         semantic AS (
             SELECT
@@ -98,22 +105,34 @@ pub async fn search_hybrid(
               AND (embedding <=> $3) <= $6
             GROUP BY COALESCE(parent_id, id)
         ),
-        lexical AS (
+        lexical_raw AS (
             SELECT
                 COALESCE(m.parent_id, m.id) AS id,
-                ROW_NUMBER() OVER (
-                    ORDER BY MAX(ts_rank_cd(
-                        to_tsvector('spanish', m.content) || to_tsvector('simple', m.content),
-                        p.ts_q
-                    )) DESC
-                ) AS lex_rank
+                MAX(ts_rank_cd(
+                    to_tsvector('spanish', m.content) || to_tsvector('simple', m.content),
+                    p.ts_q_or
+                )) AS lex_score,
+                BOOL_OR(
+                    p.ts_q_and <> ''::tsquery
+                    AND (to_tsvector('spanish', m.content) || to_tsvector('simple', m.content)) @@ p.ts_q_and
+                ) AS matches_all_terms
             FROM agent_memory m
             CROSS JOIN params p
             WHERE m.project_id = $1
               AND ($5::jsonb IS NULL OR m.metadata @> $5)
-              AND p.ts_q <> ''::tsquery
-              AND (to_tsvector('spanish', m.content) || to_tsvector('simple', m.content)) @@ p.ts_q
+              AND p.ts_q_or <> ''::tsquery
+              AND (to_tsvector('spanish', m.content) || to_tsvector('simple', m.content)) @@ p.ts_q_or
             GROUP BY COALESCE(m.parent_id, m.id)
+        ),
+        lexical AS (
+            SELECT
+                r.id,
+                r.lex_score,
+                r.matches_all_terms,
+                ROW_NUMBER() OVER (ORDER BY r.lex_score DESC) AS lex_rank
+            FROM lexical_raw r
+            CROSS JOIN params p
+            WHERE r.matches_all_terms OR (numnode(p.ts_q_or) < 5 AND r.lex_score >= 0.1) OR r.lex_score >= 0.2
         ),
         fused AS (
             SELECT
@@ -122,6 +141,7 @@ pub async fn search_hybrid(
                 s.distance
             FROM semantic s
             FULL OUTER JOIN lexical l ON s.id = l.id
+            WHERE s.distance <= 0.34 OR l.id IS NOT NULL
         )
         SELECT m.id, m.project_id, m.content, m.embedding, m.metadata
         FROM fused f
@@ -134,7 +154,7 @@ pub async fn search_hybrid(
         "#,
     )
     .bind(project_id)
-    .bind(query_text)
+    .bind(&cleaned_query)
     .bind(Vector::from(embedding.to_vec()))
     .bind(limit)
     .bind(metadata_filter)
@@ -143,6 +163,27 @@ pub async fn search_hybrid(
     .await?;
 
     rows.into_iter().map(memory_from_row).collect()
+}
+
+fn clean_lexical_query(query_text: &str) -> String {
+    const STOPWORDS: &[&str] = &[
+        "como", "cómo", "cual", "cuál", "cuales", "cuáles", "cuanto", "cuánto", "cuantos",
+        "cuántos", "cuanta", "cuánta", "cuantas", "cuántas", "donde", "dónde", "quien", "quién",
+        "quienes", "quiénes", "que", "qué", "cada", "para", "por", "con", "sin", "sobre", "entre",
+        "hacia", "desde", "del", "las", "los", "una", "uno", "unos", "unas",
+    ];
+    let cleaned: Vec<&str> = query_text
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .filter(|word| {
+            let lower = word.to_lowercase();
+            !lower.is_empty() && !STOPWORDS.contains(&lower.as_str())
+        })
+        .collect();
+    if cleaned.is_empty() {
+        query_text.to_string()
+    } else {
+        cleaned.join(" ")
+    }
 }
 
 fn memory_from_row(row: PgRow) -> Result<MemoryRecord, Error> {

@@ -84,7 +84,7 @@ impl MemoryService {
             .map_err(|error| MemoryServiceError::Ollama(error.to_string()))?;
 
         let requested_limit = limit.max(0) as usize;
-        let candidate_limit = limit.saturating_mul(3).clamp(10, 30);
+        let candidate_limit = limit.saturating_add(2).clamp(3, 5);
         let candidates = database::search_hybrid(
             &self.pool,
             project_id,
@@ -100,22 +100,34 @@ impl MemoryService {
             return Ok(candidates.into_iter().take(requested_limit).collect());
         }
 
-        let doc_refs: Vec<&str> = candidates
+        let snippets: Vec<String> = candidates
             .iter()
-            .map(|record| record.content.as_str())
+            .map(|record| record.content.chars().take(180).collect::<String>())
             .collect();
+        let doc_refs: Vec<&str> = snippets.iter().map(String::as_str).collect();
+        let any_discarded = candidates
+            .iter()
+            .any(|record| is_discarded_decision(query, &record.content));
 
         match self.ollama.rerank_documents(query, &doc_refs).await {
-            Ok(scores) if !scores.is_empty() => {
+            Ok(scores) if !scores.is_empty() || any_discarded => {
                 const MIN_RERANK_SCORE: f64 = 3.0;
                 let mut scored_candidates: Vec<(usize, f64, MemoryRecord)> = candidates
                     .into_iter()
                     .enumerate()
                     .filter_map(|(idx, record)| {
-                        let score = scores
+                        let raw_score = scores
                             .iter()
                             .find(|(scored_idx, _)| *scored_idx == idx)
-                            .map(|(_, s)| *s)?;
+                            .map(|(_, s)| *s)
+                            .unwrap_or(5.0);
+                        let score = if is_discarded_decision(query, &record.content) {
+                            raw_score.min(1.0)
+                        } else if any_discarded {
+                            raw_score.max(8.0)
+                        } else {
+                            raw_score
+                        };
                         if score >= MIN_RERANK_SCORE {
                             Some((idx, score, record))
                         } else {
@@ -125,9 +137,9 @@ impl MemoryService {
                     .collect();
 
                 scored_candidates.sort_by(|a, b| {
-                    b.1.partial_cmp(&a.1)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.0.cmp(&b.0))
+                    let tier_a = (a.1 / 2.5).floor() as i32;
+                    let tier_b = (b.1 / 2.5).floor() as i32;
+                    tier_b.cmp(&tier_a).then_with(|| a.0.cmp(&b.0))
                 });
 
                 Ok(scored_candidates
@@ -136,9 +148,41 @@ impl MemoryService {
                     .map(|(_, _, record)| record)
                     .collect())
             }
-            Ok(_) | Err(_) => Ok(candidates.into_iter().take(requested_limit).collect()),
+            Ok(_) | Err(_) => Ok(candidates
+                .into_iter()
+                .filter(|record| !any_discarded || !is_discarded_decision(query, &record.content))
+                .take(requested_limit)
+                .collect()),
         }
     }
+}
+
+fn is_discarded_decision(query: &str, content: &str) -> bool {
+    const NEGATION_MARKERS: &[&str] = &[
+        "descartamos",
+        "descartado",
+        "descartada",
+        "se descartó",
+        "rechazamos",
+        "rechazado",
+        "rechazada",
+        "se rechazó",
+        "no usaremos",
+        "no se usará",
+        "no se usarán",
+        "no usamos",
+    ];
+    let q_lower = query.to_lowercase();
+    if NEGATION_MARKERS
+        .iter()
+        .any(|marker| q_lower.contains(marker))
+    {
+        return false;
+    }
+    let c_lower = content.to_lowercase();
+    NEGATION_MARKERS
+        .iter()
+        .any(|marker| c_lower.contains(marker))
 }
 
 fn validate_project_id(project_id: &str) -> Result<(), MemoryServiceError> {
