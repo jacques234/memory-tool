@@ -8,8 +8,9 @@ use memory_tool::domain::error::MemoryError;
 use memory_tool::domain::ports::{Embedder, Reranker};
 use memory_tool::infrastructure::models::{
     download_models, models_present, FastEmbedder, FastReranker, EMBEDDING_DIMENSION,
-    EMBEDDING_MODEL_ID, EMBEDDING_ONNX_FILE, EMBEDDING_ONNX_REPO, EMBEDDING_TOKENIZER_REPO,
-    RERANKER_MODEL_FILE, RERANKER_MODEL_ID,
+    EMBEDDING_MODEL_ID, EMBEDDING_ONNX_FILE, EMBEDDING_ONNX_REPO, EMBEDDING_ONNX_REVISION,
+    EMBEDDING_TOKENIZER_REPO, EMBEDDING_TOKENIZER_REVISION, RERANKER_MODEL_FILE, RERANKER_MODEL_ID,
+    RERANKER_REVISION,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -35,18 +36,27 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+/// Pinned commit of `model_id`, the folder name its snapshot lives under.
+fn revision(model_id: &str) -> &'static str {
+    match model_id {
+        EMBEDDING_ONNX_REPO => EMBEDDING_ONNX_REVISION,
+        EMBEDDING_TOKENIZER_REPO => EMBEDDING_TOKENIZER_REVISION,
+        _ => RERANKER_REVISION,
+    }
+}
+
 /// Snapshot folder of `model_id` in an hf-hub cache rooted at `root`.
 fn snapshot(root: &Path, model_id: &str) -> PathBuf {
     root.join(format!("models--{}", model_id.replace('/', "--")))
         .join("snapshots")
-        .join("rev")
+        .join(revision(model_id))
 }
 
 /// Fakes an hf-hub cache entry (refs/main -> snapshot) holding `files`.
 fn fake_model(root: &Path, model_id: &str, files: &[&str]) -> std::io::Result<()> {
     let repo = root.join(format!("models--{}", model_id.replace('/', "--")));
     std::fs::create_dir_all(repo.join("refs"))?;
-    std::fs::write(repo.join("refs").join("main"), "rev")?;
+    std::fs::write(repo.join("refs").join("main"), revision(model_id))?;
     for file in files {
         let path = snapshot(root, model_id).join(file);
         if let Some(parent) = path.parent() {

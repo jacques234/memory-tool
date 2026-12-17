@@ -90,7 +90,10 @@ fn test_tools_list_has_three_tools() -> Result<(), TestError> {
         assert!(!required.iter().any(|r| r == "project_id"));
     }
     assert_eq!(tools[2]["inputSchema"]["required"], json!(["id"]));
-    assert_eq!(tools[1]["inputSchema"]["properties"]["limit"]["default"], 10);
+    assert_eq!(
+        tools[1]["inputSchema"]["properties"]["limit"]["default"],
+        10
+    );
     Ok(())
 }
 
@@ -186,10 +189,7 @@ fn test_service_error_is_tool_error_not_crash() -> Result<(), TestError> {
         json!({"project_id": "p", "query": "q"}),
     )?;
     assert_eq!(response["result"]["isError"], true);
-    assert_eq!(
-        text_of(&response)?,
-        MemoryError::ModelsMissing.to_string()
-    );
+    assert_eq!(text_of(&response)?, MemoryError::ModelsMissing.to_string());
     Ok(())
 }
 
@@ -236,10 +236,9 @@ fn test_protocol_errors_and_notifications() -> Result<(), TestError> {
         json!({"jsonrpc": "2.0", "id": 9, "method": "ping"}),
     )?;
     assert_eq!(ping["result"], json!({}));
-    let notification = server
-        .handle_message(
-            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
-        );
+    let notification = server.handle_message(
+        &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
+    );
     assert!(notification.is_none());
     let parse = server.handle_message("{not json").ok_or("response")?;
     let parse: Value = serde_json::from_str(&parse)?;

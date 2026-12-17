@@ -1,6 +1,6 @@
 # Backlog: Vector Memory Agent API
 
-> Estado actual: Git inicializado, rama `feature/slice-8-reranking`. Slice 8 (Re-ranking con Cross-Encoder fuera de la BD) completado y verificado; todos los slices completados.
+> Estado actual: rama `feature/slice-9-binario-local`. Slice 9 (binario único local-first) completado; los slices 0-8 corresponden a la pila Docker anterior (etiqueta `v0.1-docker`).
 
 ## Slice 0: Infraestructura y Entorno
 
@@ -62,3 +62,12 @@
 - [x] Implementar `OllamaClient::rerank_documents` contra `/api/generate` usando `qwen2.5:0.5b` (configurable con `OLLAMA_RERANK_MODEL`) y esquema JSON estructurado (`scores: [{index, score}]`).
 - [x] Orquestar búsqueda en 2 etapas en `MemoryService::search`: recuperar candidatos de `search_hybrid`, cortocircuitar cuando hay `<= 1` candidato, re-ordenar por score de Cross-Encoder y descartar candidatos con `score < 3.0` (ej. opciones descartadas o negaciones).
 - [x] Verificar con tests unitarios/HTTP y prueba en vivo contra `qwen2.5:0.5b`.
+
+## Slice 9: Binario único local-first
+
+- [x] Sustituir Axum + Postgres/pgvector + Ollama por un ejecutable síncrono `memory-tool` con SQLite (FTS5) y búsqueda vectorial por fuerza bruta.
+- [x] Embeddings (`multilingual-e5-small`, int8) y re-ranking (`jina-reranker-v2`, int8) en proceso con fastembed, con revisiones de Hugging Face fijadas.
+- [x] Servidor MCP por stdio (`memory_store`, `memory_search`, `memory_delete`) y CLI (`mcp`, `setup`, `doctor`, `store`, `search`).
+- [x] `setup` para Claude Code, Codex y Kiro, sin pisar otras entradas y con copia `.bak`.
+- [x] Benchmark RAG de 8 escenarios portado a `tests/benchmark.rs`.
+- [x] Distribución con `dist` (instaladores `shell` y `powershell`), README y documentación.

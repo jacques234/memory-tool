@@ -13,7 +13,7 @@ use fastembed::{
     UserDefinedRerankingModel,
 };
 use hf_hub::api::sync::{Api, ApiBuilder};
-use hf_hub::Cache;
+use hf_hub::{Cache, Repo, RepoType};
 
 use crate::domain::error::MemoryError;
 use crate::domain::ports::{Embedder, Reranker};
@@ -43,26 +43,48 @@ const TOKENIZER_FILES: [&str; 4] = [
 const PASSAGE_PREFIX: &str = "passage: ";
 const QUERY_PREFIX: &str = "query: ";
 
-/// A file of a Hugging Face model repo.
+/// Commit each repo is fetched at. Pinned so that an upstream re-export cannot
+/// change the vectors under the same database model id.
+pub const EMBEDDING_TOKENIZER_REVISION: &str = "614241f622f53c4eeff9890bdc4f31cfecc418b3";
+pub const EMBEDDING_ONNX_REVISION: &str = "761b726dd34fb83930e26aab4e9ac3899aa1fa78";
+pub const RERANKER_REVISION: &str = "9cfeff2df7d40d1b78e75e5e9cebec92a99813c9";
+
+/// A file of a Hugging Face model repo at a fixed revision.
 #[derive(Clone, Copy)]
 struct HubFile {
     repo: &'static str,
+    revision: &'static str,
     file: &'static str,
 }
 
-/// The ONNX file of `onnx_repo`, then the tokenizer files of `tokenizer_repo`.
+impl HubFile {
+    fn repo(self) -> Repo {
+        Repo::with_revision(
+            self.repo.to_string(),
+            RepoType::Model,
+            self.revision.to_string(),
+        )
+    }
+}
+
+/// A repo with the commit it is pinned to.
+type PinnedRepo = (&'static str, &'static str);
+
+/// The ONNX file of `onnx`, then the tokenizer files of `tokenizer`.
 fn model_files(
-    onnx_repo: &'static str,
+    (onnx_repo, onnx_revision): PinnedRepo,
     onnx_file: &'static str,
-    tokenizer_repo: &'static str,
+    (tokenizer_repo, tokenizer_revision): PinnedRepo,
 ) -> [HubFile; 5] {
     let tokenizer = |file| HubFile {
         repo: tokenizer_repo,
+        revision: tokenizer_revision,
         file,
     };
     [
         HubFile {
             repo: onnx_repo,
+            revision: onnx_revision,
             file: onnx_file,
         },
         tokenizer(TOKENIZER_FILES[0]),
@@ -74,14 +96,15 @@ fn model_files(
 
 fn embedding_files() -> [HubFile; 5] {
     model_files(
-        EMBEDDING_ONNX_REPO,
+        (EMBEDDING_ONNX_REPO, EMBEDDING_ONNX_REVISION),
         EMBEDDING_ONNX_FILE,
-        EMBEDDING_TOKENIZER_REPO,
+        (EMBEDDING_TOKENIZER_REPO, EMBEDDING_TOKENIZER_REVISION),
     )
 }
 
 fn reranker_files() -> [HubFile; 5] {
-    model_files(RERANKER_MODEL_ID, RERANKER_MODEL_FILE, RERANKER_MODEL_ID)
+    let repo = (RERANKER_MODEL_ID, RERANKER_REVISION);
+    model_files(repo, RERANKER_MODEL_FILE, repo)
 }
 
 fn model_err(e: impl std::fmt::Display) -> MemoryError {
@@ -101,11 +124,15 @@ fn cache_root(models_dir: &Path) -> PathBuf {
         .unwrap_or_else(|_| models_dir.to_path_buf())
 }
 
-/// Path of `file` in the local cache, if already on disk.
+/// Path of `file` in the local cache, if already on disk. Looks straight into
+/// the snapshot of the pinned commit, so it does not depend on `refs/`.
 fn cached_file(models_dir: &Path, file: HubFile) -> Option<PathBuf> {
-    Cache::new(cache_root(models_dir))
-        .model(file.repo.to_string())
-        .get(file.file)
+    let path = cache_root(models_dir)
+        .join(file.repo().folder_name())
+        .join("snapshots")
+        .join(file.revision)
+        .join(file.file);
+    path.is_file().then_some(path)
 }
 
 /// Whether every file both models load is already on disk. Never downloads.
@@ -151,7 +178,7 @@ fn local_paths(
         None
     };
     let locate = |f: HubFile| match &api {
-        Some(api) => api.model(f.repo.to_string()).get(f.file).map_err(model_err),
+        Some(api) => api.repo(f.repo()).get(f.file).map_err(model_err),
         None => cached_file(models_dir, f).ok_or(MemoryError::ModelsMissing),
     };
     let [a, b, c, d, e] = files;
@@ -316,5 +343,32 @@ impl Reranker for FastReranker {
             }
         }
         Ok(scores)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revisions_are_full_commit_ids() {
+        for rev in [
+            EMBEDDING_TOKENIZER_REVISION,
+            EMBEDDING_ONNX_REVISION,
+            RERANKER_REVISION,
+        ] {
+            assert_eq!(rev.len(), 40, "{rev}");
+            assert!(
+                rev.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+                "{rev}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_file_is_pinned() {
+        for f in embedding_files().into_iter().chain(reranker_files()) {
+            assert_eq!(f.revision.len(), 40, "{}", f.repo);
+        }
     }
 }

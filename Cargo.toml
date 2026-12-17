@@ -3,6 +3,8 @@ name = "memory-tool"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
+description = "Local-first long-term memory for AI agents over MCP"
+repository = "https://github.com/jacques234/memory-tool"
 
 [lib]
 name = "memory_tool"
@@ -27,7 +29,7 @@ which = "8"
 [dev-dependencies]
 tempfile = "3"
 
-# Dependencies are declared up front; later slice-9 tasks start using them.
-# Remove this once every dependency is in use.
-[lints.cargo]
-unused_dependencies = "allow"
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
