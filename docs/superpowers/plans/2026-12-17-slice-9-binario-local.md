@@ -28,11 +28,11 @@
 
 ## Review Focus
 
-1. **`claude` y `codex` instalados con npm en Windows son shims `.cmd`**: `std::process::Command::new("claude")` no los encuentra. Se espera que `setup` los localice respetando `PATHEXT` (crate `which`) y los ejecute. Test en la Tarea 7 (`finds_cmd_shim_on_path`).
-2. **Rutas con espacios**: la carpeta personal del usuario es `C:\Users\DELL I7`. La ruta del ejecutable y de la base de datos deben sobrevivir intactas en JSON, TOML y argumentos de proceso. Test en la Tarea 7 (`merge_preserves_exe_path_with_spaces`).
-3. **Consultas con sintaxis de FTS5** (`"`, `*`, `(`, `:`, `AND`, `NEAR`, `-`): la búsqueda debe devolver resultados normales, nunca un error de sintaxis de SQLite. Test en la Tarea 2 (`fts_query_escapes_operators`).
-4. **Dos sesiones de agente escribiendo a la vez**: dos procesos con el mismo `memory.db` no deben fallar con "database is locked". Test en la Tarea 2 (`concurrent_writers_do_not_fail`).
-5. **Texto largo sin puntos** (un log pegado, un párrafo de 3000 caracteres sin `. `): el fragmentador debe partirlo en chunks de ≤ 400 caracteres para que no se trunque en silencio al calcular el embedding. Test en la Tarea 1 (`splits_long_text_without_periods`).
+1. **`claude` y `codex` instalados con npm en Windows son shims `.cmd`**: `std::process::Command::new("claude")` no los encuentra. Se espera que `setup` los localice respetando `PATHEXT` (crate `which`) y los ejecute. Test en la Task 7 (`finds_cmd_shim_on_path`).
+2. **Rutas con espacios**: la carpeta personal del usuario es `C:\Users\DELL I7`. La ruta del ejecutable y de la base de datos deben sobrevivir intactas en JSON, TOML y argumentos de proceso. Test en la Task 7 (`merge_preserves_exe_path_with_spaces`).
+3. **Consultas con sintaxis de FTS5** (`"`, `*`, `(`, `:`, `AND`, `NEAR`, `-`): la búsqueda debe devolver resultados normales, nunca un error de sintaxis de SQLite. Test en la Task 2 (`fts_query_escapes_operators`).
+4. **Dos sesiones de agente escribiendo a la vez**: dos procesos con el mismo `memory.db` no deben fallar con "database is locked". Test en la Task 2 (`concurrent_writers_do_not_fail`).
+5. **Texto largo sin puntos** (un log pegado, un párrafo de 3000 caracteres sin `. `): el fragmentador debe partirlo en chunks de ≤ 400 caracteres para que no se trunque en silencio al calcular el embedding. Test en la Task 1 (`splits_long_text_without_periods`).
 
 ---
 
@@ -62,11 +62,11 @@
 | `tests/common/mod.rs` | `HashEmbedder`, `ScriptedReranker`, `FailingReranker`, helpers de tempdir. |
 | `tests/store.rs`, `tests/service.rs`, `tests/mcp_server.rs`, `tests/agents.rs`, `tests/cli.rs`, `tests/benchmark.rs` | Tests de integración. |
 
-Se eliminan (Tarea 1): `src/routes/`, `src/infrastructure/{database,ollama_client,memory_api_client}.rs`, `src/bin/memory_mcp.rs`, `migrations/`, `docker-compose.yml`, `.env.example`, `openapi.json`, `.kimi-code/`, `tests/{generate_embedding,http_memory,persistence,openapi}.rs`. Se eliminan en la Tarea 10: `scripts/benchmark_rag.ps1`, `docs/agent-integration.md`.
+Se eliminan (Task 1): `src/routes/`, `src/infrastructure/{database,ollama_client,memory_api_client}.rs`, `src/bin/memory_mcp.rs`, `migrations/`, `docker-compose.yml`, `.env.example`, `openapi.json`, `.kimi-code/`, `tests/{generate_embedding,http_memory,persistence,openapi}.rs`. Se eliminan en la Task 10: `scripts/benchmark_rag.ps1`, `docs/agent-integration.md`.
 
 ---
 
-### Tarea 0: Entorno de desarrollo y punto de retorno
+### Task 0: Entorno de desarrollo y punto de retorno
 
 **Files:** ninguno.
 
@@ -96,13 +96,13 @@ Expected: `git tag --list v0.1-docker` la muestra; `git branch --show-current` i
 
 ---
 
-### Tarea 1: Retirar la pila Docker y crear el esqueleto del dominio
+### Task 1: Retirar la pila Docker y crear el esqueleto del dominio
 
 **Files:**
-- Delete: los listados en "Se eliminan (Tarea 1)".
+- Delete: los listados en "Se eliminan (Task 1)".
 - Modify: `Cargo.toml`, `src/lib.rs`, `src/main.rs`, `src/domain/mod.rs`, `src/services/mod.rs`, `src/infrastructure/mod.rs`, `.gitignore`
 - Create: `src/domain/{models,error,ports}.rs`, `src/services/{chunking,lexical}.rs`, `src/cli.rs` (vacío salvo `pub fn run() -> Result<(), MemoryError> { Ok(()) }`)
-- Delete: `src/services/memory_service.rs` (se reescribe en la Tarea 3), `src/mcp/*` (se reescribe en la Tarea 5)
+- Delete: `src/services/memory_service.rs` (se reescribe en la Task 3), `src/mcp/*` (se reescribe en la Task 5)
 
 **Interfaces:**
 - Produces:
@@ -157,14 +157,14 @@ git commit -m "refactor!: remove docker stack and add local-first domain skeleto
 
 ---
 
-### Tarea 2: Almacén SQLite
+### Task 2: Almacén SQLite
 
 **Files:**
 - Create: `src/infrastructure/paths.rs`, `src/infrastructure/store.rs`, `src/services/metadata.rs`, `tests/store.rs`, `tests/common/mod.rs`
 - Modify: `src/services/lexical.rs` (añade `fts_match_expression`)
 
 **Interfaces:**
-- Consumes: `Memory`, `MemoryError` (Tarea 1).
+- Consumes: `Memory`, `MemoryError` (Task 1).
 - Produces:
   - `paths.rs`: `pub fn data_dir() -> Result<PathBuf, MemoryError>`, `pub fn db_path(data_dir: &Path) -> PathBuf` (`memory.db`), `pub fn models_dir(data_dir: &Path) -> PathBuf` (`models`).
   - `pub struct ChunkRow { pub chunk_id: i64, pub memory_id: String, pub text: String, pub embedding: Vec<f32>, pub metadata: Value, pub created_at: String }`
@@ -236,7 +236,7 @@ git commit -m "feat(store): add sqlite store with fts5, model pinning and wal"
 
 ---
 
-### Tarea 3: `MemoryService` (guardar, buscar, borrar)
+### Task 3: `MemoryService` (guardar, buscar, borrar)
 
 **Files:**
 - Create: `src/services/ranking.rs`, `src/services/memory_service.rs`, `tests/service.rs`
@@ -245,7 +245,7 @@ git commit -m "feat(store): add sqlite store with fts5, model pinning and wal"
 **Interfaces:**
 - Consumes: `Store`, `ChunkRow`, `json_contains`, `split_into_chunks`, `clean_lexical_query`, `fts_match_expression`, `Embedder`, `Reranker` (Tareas 1–2).
 - Produces:
-  - `pub struct SearchConfig { pub min_cosine: f32, pub min_rerank_score: f32, pub recency_weight_rerank: f64, pub recency_weight_rrf: f64, pub recency_half_life_days: f64 }` con `Default` (valores iniciales: `0.80`, `0.20`, `0.05`, `0.002`, `30.0`; se calibran en la Tarea 9).
+  - `pub struct SearchConfig { pub min_cosine: f32, pub min_rerank_score: f32, pub recency_weight_rerank: f64, pub recency_weight_rrf: f64, pub recency_half_life_days: f64 }` con `Default` (valores iniciales: `0.80`, `0.20`, `0.05`, `0.002`, `30.0`; se calibran en la Task 9).
   - `ranking.rs`: `pub const RRF_K: f64 = 60.0;` `pub fn rrf_fuse(rankings: &[&[i64]]) -> Vec<(i64, f64)>` (ids de chunk con score, mayor primero); `pub fn recency_decay(age_days: f64, half_life_days: f64) -> f64` (= `0.5^(age/half_life)`, 1.0 para edad ≤ 0).
   - `pub const MAX_LIMIT: usize = 50;`
   - `impl MemoryService`:
@@ -308,7 +308,7 @@ git commit -m "feat(search): hybrid rrf search with chunk reranking and recency 
 
 ---
 
-### Tarea 4: Resolución de `project_id`
+### Task 4: Resolución de `project_id`
 
 **Files:**
 - Create: `src/services/project.rs` (tests unitarios dentro)
@@ -340,7 +340,7 @@ git commit -m "feat(project): resolve project_id from argument, env or git root"
 
 ---
 
-### Tarea 5: Servidor MCP síncrono
+### Task 5: Servidor MCP síncrono
 
 **Files:**
 - Create: `src/mcp/mod.rs`, `src/mcp/tools.rs`
@@ -380,7 +380,7 @@ git commit -m "feat(mcp): synchronous stdio server with store, search and delete
 
 ---
 
-### Tarea 6: Modelos reales con fastembed
+### Task 6: Modelos reales con fastembed
 
 **Files:**
 - Create: `src/infrastructure/models.rs`, `tests/models.rs` (todos `#[ignore]`)
@@ -410,7 +410,7 @@ git commit -m "feat(mcp): synchronous stdio server with store, search and delete
 
 - [ ] **Paso 5: Medir presupuesto**
 
-Con un binario temporal o un test `#[ignore]` que cargue ambos modelos y haga una búsqueda, medir el pico de memoria (`(Get-Process -Id <pid>).PeakWorkingSet64` en PowerShell) y el tamaño de `models/` (`Get-ChildItem -Recurse | Measure-Object Length -Sum`). Anotar ambos números en el mensaje de commit. Si superan ~1 GB, aplicar la regla del spec ("Decisiones de quien construya"): probar `ParaphraseMLMiniLML12V2Q` para embeddings y/o `BGERerankerV2M3` o sin re-ranker, actualizar las constantes y repetir los pasos 4–5. La decisión final se valida en la Tarea 9.
+Con un binario temporal o un test `#[ignore]` que cargue ambos modelos y haga una búsqueda, medir el pico de memoria (`(Get-Process -Id <pid>).PeakWorkingSet64` en PowerShell) y el tamaño de `models/` (`Get-ChildItem -Recurse | Measure-Object Length -Sum`). Anotar ambos números en el mensaje de commit. Si superan ~1 GB, aplicar la regla del spec ("Decisiones de quien construya"): probar `ParaphraseMLMiniLML12V2Q` para embeddings y/o `BGERerankerV2M3` o sin re-ranker, actualizar las constantes y repetir los pasos 4–5. La decisión final se valida en la Task 9.
 
 - [ ] **Paso 6: Commit**
 
@@ -421,7 +421,7 @@ git commit -m "feat(models): in-process fastembed embedder and cross-encoder rer
 
 ---
 
-### Tarea 7: Configuración de agentes (`setup`)
+### Task 7: Configuración de agentes (`setup`)
 
 **Files:**
 - Create: `src/infrastructure/agents.rs`, `tests/agents.rs`
@@ -474,7 +474,7 @@ git commit -m "feat(setup): configure claude code, codex and kiro without clobbe
 
 ---
 
-### Tarea 8: CLI y `doctor`
+### Task 8: CLI y `doctor`
 
 **Files:**
 - Modify: `src/cli.rs`, `src/main.rs`
@@ -526,7 +526,7 @@ git commit -m "feat(cli): add mcp, setup, doctor, store and search commands"
 
 ---
 
-### Tarea 9: Benchmark de calidad y calibración
+### Task 9: Benchmark de calidad y calibración
 
 **Files:**
 - Create: `tests/benchmark.rs` (un test `#[ignore]` por escenario, más un corpus compartido)
@@ -556,7 +556,7 @@ Expected: inicialmente puede fallar; registrar qué escenarios fallan y los scor
 
 - [ ] **Paso 3: Calibrar `SearchConfig::default()`**
 
-Ajustar `min_cosine`, `min_rerank_score` y los pesos de recencia hasta que pasen los 8, sin tocar el algoritmo. Repetir el paso 2 hasta PASS. Mantener verdes los tests de la Tarea 3 (usan su propia config).
+Ajustar `min_cosine`, `min_rerank_score` y los pesos de recencia hasta que pasen los 8, sin tocar el algoritmo. Repetir el paso 2 hasta PASS. Mantener verdes los tests de la Task 3 (usan su propia config).
 
 - [ ] **Paso 4 (condicional): Decisiones descartadas**
 
@@ -580,7 +580,7 @@ git commit -m "test(benchmark): port 8-scenario rag benchmark and calibrate thre
 
 ---
 
-### Tarea 10: Distribución, documentación y prueba de punta a punta
+### Task 10: Distribución, documentación y prueba de punta a punta
 
 **Files:**
 - Create: `README.md`, configuración de `dist` (`dist-workspace.toml` o `[workspace.metadata.dist]` en `Cargo.toml`), `.github/workflows/release.yml` (generado)
@@ -594,7 +594,7 @@ Verify: `dist plan` lista los 3 binarios y los artefactos `memory-tool-installer
 
 - [ ] **Paso 2: El ejecutable no depende de DLLs sueltas**
 
-Run: `cargo build --release`, copiar solo `target/release/memory-tool.exe` a una carpeta temporal vacía y ejecutar desde ahí `.\memory-tool.exe doctor` con `MEMORY_TOOL_HOME` apuntando a los datos de la Tarea 8.
+Run: `cargo build --release`, copiar solo `target/release/memory-tool.exe` a una carpeta temporal vacía y ejecutar desde ahí `.\memory-tool.exe doctor` con `MEMORY_TOOL_HOME` apuntando a los datos de la Task 8.
 Expected: arranca y `doctor` pasa; ningún error de `onnxruntime.dll`. Si falla, parar e informar: es un anti-objetivo del spec y requiere decisión.
 
 - [ ] **Paso 3: Documentación**
