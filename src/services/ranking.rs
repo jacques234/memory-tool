@@ -9,6 +9,7 @@ pub struct SearchConfig {
     pub recency_weight_rerank: f64,
     pub recency_weight_rrf: f64,
     pub recency_half_life_days: f64,
+    pub duplicate_threshold: f32,
 }
 
 /// Calibrated with `tests/benchmark.rs` (e5-small + jina-reranker-v2 int8):
@@ -25,6 +26,7 @@ impl Default for SearchConfig {
             recency_weight_rerank: 0.05,
             recency_weight_rrf: 0.002,
             recency_half_life_days: 30.0,
+            duplicate_threshold: 0.92,
         }
     }
 }

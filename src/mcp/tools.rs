@@ -1,5 +1,6 @@
 use crate::domain::error::MemoryError;
-use crate::services::memory_service::MemoryService;
+use crate::domain::models::Kind;
+use crate::services::memory_service::{MemoryService, NewMemory, SearchFilter, StoreOutcome};
 use crate::services::project::resolve_project;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -125,8 +126,23 @@ pub fn call(
             let args: StoreArguments = parse_arguments(name, arguments)?;
             run(service, |service| {
                 let project = project_of(context, args.project_id.as_deref())?;
-                let memory = service.store(&project, &args.content, args.metadata)?;
-                to_json(&memory)
+                let outcome = service.store(NewMemory {
+                    project_id: &project,
+                    content: &args.content,
+                    kind: Kind::Project,
+                    metadata: args.metadata,
+                    force: false,
+                })?;
+                match outcome {
+                    StoreOutcome::Stored(memory) => to_json(&memory),
+                    StoreOutcome::Duplicate(duplicate) => Ok(json!({
+                        "stored": false,
+                        "duplicate_of": {
+                            "id": duplicate.memory.id,
+                            "similarity": duplicate.similarity,
+                        },
+                    })),
+                }
             })
         }
         "memory_search" => {
@@ -142,7 +158,11 @@ pub fn call(
                             MemoryError::InvalidInput("limit must be at least 1".into())
                         })?,
                 };
-                let hits = service.search(&project, &args.query, limit, args.metadata.as_ref())?;
+                let filter = SearchFilter {
+                    metadata: args.metadata,
+                    kind: None,
+                };
+                let hits = service.search(&project, &args.query, limit, &filter)?;
                 Ok(json!({ "project_id": project, "results": to_json(&hits)? }))
             })
         }

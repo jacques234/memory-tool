@@ -12,13 +12,14 @@ use std::sync::OnceLock;
 use chrono::{Duration, Utc};
 use memory_tool::domain::error::MemoryError;
 use memory_tool::domain::models::SearchHit;
+use memory_tool::domain::models::{Kind, Memory};
 use memory_tool::domain::ports::{Embedder, Reranker};
 use memory_tool::infrastructure::models::{
     models_present, FastEmbedder, FastReranker, EMBEDDING_DIMENSION, EMBEDDING_MODEL_ID,
 };
 use memory_tool::infrastructure::paths::{data_dir, models_dir};
 use memory_tool::infrastructure::store::Store;
-use memory_tool::services::memory_service::MemoryService;
+use memory_tool::services::memory_service::{MemoryService, NewMemory, SearchFilter, StoreOutcome};
 use memory_tool::services::ranking::SearchConfig;
 use serde_json::{json, Value};
 
@@ -103,6 +104,26 @@ fn use_reranker() -> bool {
     !std::env::var("MEMORY_TOOL_BENCH_NO_RERANKER").is_ok_and(|v| v == "1")
 }
 
+/// Stores the corpus document unconditionally (no duplicate check).
+fn put(
+    service: &mut MemoryService,
+    project: &str,
+    content: &str,
+    metadata: Option<Value>,
+) -> Result<Memory, TestError> {
+    let outcome = service.store(NewMemory {
+        project_id: project,
+        content,
+        kind: Kind::Project,
+        metadata,
+        force: true,
+    })?;
+    match outcome {
+        StoreOutcome::Stored(memory) => Ok(memory),
+        StoreOutcome::Duplicate(_) => Err("duplicado inesperado con force".into()),
+    }
+}
+
 struct Bench {
     _dir: tempfile::TempDir,
     service: MemoryService,
@@ -130,32 +151,49 @@ fn bench() -> Result<Bench, TestError> {
     );
     let prod_messaging =
         |status: &str| json!({"env": "prod", "topic": "messaging", "status": status});
-    service.store(PROJECT, DOC1, Some(prod_messaging("accepted")))?;
-    service.store(PROJECT, DOC2, Some(prod_messaging("discarded")))?;
-    let postmortem = service.store(
+    put(
+        &mut service,
+        PROJECT,
+        DOC1,
+        Some(prod_messaging("accepted")),
+    )?;
+    put(
+        &mut service,
+        PROJECT,
+        DOC2,
+        Some(prod_messaging("discarded")),
+    )?;
+    let postmortem = put(
+        &mut service,
         PROJECT,
         &DOC3_PARAGRAPHS.join("\n\n"),
         Some(json!({"env": "prod", "kind": "postmortem"})),
     )?;
-    service.store(
+    put(
+        &mut service,
         PROJECT,
         DOC4,
         Some(json!({"env": "prod", "kind": "incident"})),
     )?;
-    service.store(
+    put(
+        &mut service,
         PROJECT,
         DOC5,
         Some(json!({"env": "staging", "kind": "config"})),
     )?;
-    service.store(INTRUDER, DOC6, Some(json!({"env": "prod"})))?;
+    put(&mut service, INTRUDER, DOC6, Some(json!({"env": "prod"})))?;
     let backups = json!({"env": "prod", "topic": "backups"});
     service.store_at(
-        PROJECT,
-        DOC7,
-        Some(backups.clone()),
+        NewMemory {
+            project_id: PROJECT,
+            content: DOC7,
+            kind: Kind::Project,
+            metadata: Some(backups.clone()),
+            force: true,
+        },
         Utc::now() - Duration::days(90),
     )?;
-    service.store(PROJECT, DOC8, Some(backups))?;
+    put(&mut service, PROJECT, DOC8, Some(backups))?;
     Ok(Bench {
         _dir: dir,
         service,
@@ -171,9 +209,15 @@ fn search(
     limit: usize,
     metadata: Option<Value>,
 ) -> Result<Vec<SearchHit>, TestError> {
-    let hits = bench
-        .service
-        .search(PROJECT, query, limit, metadata.as_ref())?;
+    let hits = bench.service.search(
+        PROJECT,
+        query,
+        limit,
+        &SearchFilter {
+            metadata,
+            kind: None,
+        },
+    )?;
     let mode = if use_reranker() {
         "re-ranker"
     } else {

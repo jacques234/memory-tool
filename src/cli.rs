@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
 use crate::domain::error::MemoryError;
+use crate::domain::models::Kind;
 use crate::infrastructure::agents::{configure, restart_note, Agent, SetupOutcome};
 use crate::infrastructure::doctor::{passed, run_checks, Level};
 use crate::infrastructure::models::{
@@ -15,7 +16,7 @@ use crate::infrastructure::models::{
 use crate::infrastructure::paths::{data_dir, db_path, models_dir};
 use crate::infrastructure::store::Store;
 use crate::mcp::{run_stdio, McpServer};
-use crate::services::memory_service::MemoryService;
+use crate::services::memory_service::{MemoryService, NewMemory, SearchFilter, StoreOutcome};
 use crate::services::project::{resolve_project, PROJECT_ENV};
 use crate::services::ranking::SearchConfig;
 
@@ -167,15 +168,30 @@ fn run_store(text: &str, project: Option<&str>, metadata: Option<&str>) -> Resul
     let cwd = std::env::current_dir().map_err(io_err)?;
     let project = resolve_project(project, env_project().as_deref(), &cwd)?;
     let mut service = build_service(&data_dir()?, false)?;
-    let memory = service.store(&project, text, metadata)?;
-    print_json(&serde_json::to_value(&memory).map_err(io_err)?)
+    let outcome = service.store(NewMemory {
+        project_id: &project,
+        content: text,
+        kind: Kind::Project,
+        metadata,
+        force: false,
+    })?;
+    match outcome {
+        StoreOutcome::Stored(memory) => print_json(&serde_json::to_value(&memory).map_err(io_err)?),
+        StoreOutcome::Duplicate(duplicate) => print_json(&json!({
+            "stored": false,
+            "duplicate_of": {
+                "id": duplicate.memory.id,
+                "similarity": duplicate.similarity,
+            },
+        })),
+    }
 }
 
 fn run_search(query: &str, project: Option<&str>, limit: usize) -> Result<(), MemoryError> {
     let cwd = std::env::current_dir().map_err(io_err)?;
     let project = resolve_project(project, env_project().as_deref(), &cwd)?;
     let service = build_service(&data_dir()?, false)?;
-    let hits = service.search(&project, query, limit, None)?;
+    let hits = service.search(&project, query, limit, &SearchFilter::default())?;
     print_json(&json!({
         "project_id": project,
         "results": serde_json::to_value(&hits).map_err(io_err)?,

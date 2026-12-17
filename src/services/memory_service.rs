@@ -16,6 +16,39 @@ use crate::services::ranking::{is_discarded_decision, recency_decay, rrf_fuse};
 pub const MAX_LIMIT: usize = 50;
 const CANDIDATES_PER_LIST: usize = 50;
 
+pub struct NewMemory<'a> {
+    pub project_id: &'a str,
+    pub content: &'a str,
+    pub kind: Kind,
+    pub metadata: Option<Value>,
+    pub force: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DuplicateOf {
+    pub memory: Memory,
+    pub similarity: f32,
+}
+
+#[derive(Debug, Clone)]
+pub enum StoreOutcome {
+    Stored(Memory),
+    Duplicate(DuplicateOf),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MemoryChanges {
+    pub content: Option<String>,
+    pub kind: Option<Kind>,
+    pub metadata: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchFilter {
+    pub metadata: Option<Value>,
+    pub kind: Option<Kind>,
+}
+
 pub struct MemoryService {
     store: Store,
     embedder: Box<dyn Embedder>,
@@ -23,8 +56,8 @@ pub struct MemoryService {
     config: SearchConfig,
 }
 
-fn age_days(created_at: &str, now: DateTime<Utc>) -> f64 {
-    DateTime::parse_from_rfc3339(created_at)
+fn age_days(timestamp: &str, now: DateTime<Utc>) -> f64 {
+    DateTime::parse_from_rfc3339(timestamp)
         .map(|t| (now - t.with_timezone(&Utc)).num_seconds() as f64 / 86_400.0)
         .unwrap_or(0.0)
 }
@@ -48,38 +81,106 @@ impl MemoryService {
         }
     }
 
-    pub fn store(
-        &mut self,
-        project_id: &str,
-        content: &str,
-        metadata: Option<Value>,
-    ) -> Result<Memory, MemoryError> {
-        self.store_at(project_id, content, metadata, Utc::now())
+    pub fn store(&mut self, new: NewMemory<'_>) -> Result<StoreOutcome, MemoryError> {
+        self.store_at(new, Utc::now())
     }
 
     pub fn store_at(
         &mut self,
-        project_id: &str,
-        content: &str,
-        metadata: Option<Value>,
-        created_at: DateTime<Utc>,
-    ) -> Result<Memory, MemoryError> {
-        if project_id.trim().is_empty() {
+        new: NewMemory<'_>,
+        at: DateTime<Utc>,
+    ) -> Result<StoreOutcome, MemoryError> {
+        if new.project_id.trim().is_empty() {
             return Err(MemoryError::InvalidInput(
                 "project_id no puede estar vacío".into(),
             ));
         }
-        if content.trim().is_empty() {
+        if new.content.trim().is_empty() {
             return Err(MemoryError::InvalidInput(
                 "content no puede estar vacío".into(),
             ));
         }
-        let metadata = metadata.unwrap_or_else(|| json!({}));
+        let metadata = new.metadata.unwrap_or_else(|| json!({}));
         if !metadata.is_object() {
             return Err(MemoryError::InvalidInput(
                 "metadata debe ser un objeto JSON".into(),
             ));
         }
+        let chunks = self.embed_chunks(new.content)?;
+        if !new.force {
+            if let Some(duplicate) = self.find_duplicate(new.project_id, &chunks)? {
+                return Ok(StoreOutcome::Duplicate(duplicate));
+            }
+        }
+        let memory = Memory {
+            id: uuid::Uuid::new_v4().to_string(),
+            project_id: new.project_id.to_string(),
+            kind: new.kind,
+            content: new.content.to_string(),
+            metadata,
+            created_at: at.to_rfc3339(),
+            updated_at: at.to_rfc3339(),
+        };
+        self.store.insert_memory(&memory, &chunks)?;
+        Ok(StoreOutcome::Stored(memory))
+    }
+
+    pub fn update(&mut self, id: &str, changes: MemoryChanges) -> Result<Memory, MemoryError> {
+        if changes.content.is_none() && changes.kind.is_none() && changes.metadata.is_none() {
+            return Err(MemoryError::InvalidInput(
+                "indica al menos un cambio: content, kind o metadata".into(),
+            ));
+        }
+        if changes
+            .content
+            .as_ref()
+            .is_some_and(|c| c.trim().is_empty())
+        {
+            return Err(MemoryError::InvalidInput(
+                "content no puede estar vacío".into(),
+            ));
+        }
+        if changes.metadata.as_ref().is_some_and(|m| !m.is_object()) {
+            return Err(MemoryError::InvalidInput(
+                "metadata debe ser un objeto JSON".into(),
+            ));
+        }
+        let mut memory = self
+            .store
+            .get_memory(id)?
+            .ok_or_else(|| MemoryError::InvalidInput(format!("no existe la memoria {id}")))?;
+        let mut chunks = None;
+        if let Some(content) = changes.content {
+            chunks = Some(self.embed_chunks(&content)?);
+            memory.content = content;
+        }
+        if let Some(kind) = changes.kind {
+            memory.kind = kind;
+        }
+        if let Some(metadata) = changes.metadata {
+            memory.metadata = metadata;
+        }
+        memory.updated_at = Utc::now().to_rfc3339();
+        self.store.update_memory(&memory, chunks.as_deref())?;
+        Ok(memory)
+    }
+
+    /// Stores a memory exported elsewhere with all its fields as given.
+    /// Returns `false` (writing nothing) when its id or content already exist.
+    pub fn import_memory(&mut self, memory: Memory) -> Result<bool, MemoryError> {
+        if self.store.get_memory(&memory.id)?.is_some()
+            || self
+                .store
+                .content_exists(&memory.project_id, &memory.content)?
+        {
+            return Ok(false);
+        }
+        let chunks = self.embed_chunks(&memory.content)?;
+        self.store.insert_memory(&memory, &chunks)?;
+        Ok(true)
+    }
+
+    fn embed_chunks(&self, content: &str) -> Result<Vec<(String, Vec<f32>)>, MemoryError> {
         let texts = split_into_chunks(content);
         let embeddings = self.embedder.embed_passages(&texts)?;
         if embeddings.len() != texts.len() {
@@ -87,18 +188,37 @@ impl MemoryService {
                 "el embedder devolvió un número de vectores distinto al de chunks".into(),
             ));
         }
-        let memory = Memory {
-            id: uuid::Uuid::new_v4().to_string(),
-            project_id: project_id.to_string(),
-            kind: Kind::Project,
-            content: content.to_string(),
-            metadata,
-            created_at: created_at.to_rfc3339(),
-            updated_at: created_at.to_rfc3339(),
-        };
-        let chunks: Vec<(String, Vec<f32>)> = texts.into_iter().zip(embeddings).collect();
-        self.store.insert_memory(&memory, &chunks)?;
-        Ok(memory)
+        Ok(texts.into_iter().zip(embeddings).collect())
+    }
+
+    /// The most similar memory of the project, if it reaches the threshold.
+    /// Similarity of a memory is the best dot product over (new chunk, chunk) pairs.
+    fn find_duplicate(
+        &self,
+        project_id: &str,
+        chunks: &[(String, Vec<f32>)],
+    ) -> Result<Option<DuplicateOf>, MemoryError> {
+        let mut best: Option<(String, f32)> = None;
+        for row in self.store.project_chunks(project_id)? {
+            let similarity = chunks
+                .iter()
+                .map(|(_, e)| dot(e, &row.embedding))
+                .fold(f32::MIN, f32::max);
+            let improves = match &best {
+                Some((id, s)) => similarity > *s || (similarity == *s && row.memory_id < *id),
+                None => true,
+            };
+            if improves {
+                best = Some((row.memory_id, similarity));
+            }
+        }
+        match best {
+            Some((id, similarity)) if similarity >= self.config.duplicate_threshold => Ok(self
+                .store
+                .get_memory(&id)?
+                .map(|memory| DuplicateOf { memory, similarity })),
+            _ => Ok(None),
+        }
     }
 
     pub fn search(
@@ -106,7 +226,7 @@ impl MemoryService {
         project_id: &str,
         query: &str,
         limit: usize,
-        metadata: Option<&Value>,
+        filter: &SearchFilter,
     ) -> Result<Vec<SearchHit>, MemoryError> {
         if project_id.trim().is_empty() {
             return Err(MemoryError::InvalidInput(
@@ -130,7 +250,13 @@ impl MemoryService {
             .store
             .project_chunks(project_id)?
             .into_iter()
-            .filter(|c| metadata.is_none_or(|m| json_contains(&c.metadata, m)))
+            .filter(|c| {
+                filter
+                    .metadata
+                    .as_ref()
+                    .is_none_or(|m| json_contains(&c.metadata, m))
+                    && filter.kind.is_none_or(|k| k == c.kind)
+            })
             .map(|c| (c.chunk_id, c))
             .collect();
 
@@ -201,7 +327,7 @@ impl MemoryService {
                 .filter(|(_, s)| *s >= cfg.min_rerank_score)
                 .map(|((c, _), s)| {
                     let decay =
-                        recency_decay(age_days(&c.created_at, now), cfg.recency_half_life_days);
+                        recency_decay(age_days(&c.updated_at, now), cfg.recency_half_life_days);
                     (*c, f64::from(s) + cfg.recency_weight_rerank * decay)
                 })
                 .collect(),
@@ -209,7 +335,7 @@ impl MemoryService {
                 .iter()
                 .map(|(c, rrf)| {
                     let decay =
-                        recency_decay(age_days(&c.created_at, now), cfg.recency_half_life_days);
+                        recency_decay(age_days(&c.updated_at, now), cfg.recency_half_life_days);
                     (*c, rrf + cfg.recency_weight_rrf * decay)
                 })
                 .collect(),
