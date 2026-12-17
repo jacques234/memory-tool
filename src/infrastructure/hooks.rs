@@ -299,7 +299,7 @@ fn crew_files(home: &Path) -> [PathBuf; 2] {
 
 // --- Instalación -----------------------------------------------------------
 
-fn manual_steps(command: &str) -> String {
+pub fn kiro_manual_steps(command: &str) -> String {
     format!(
         "Kiro Crew no permite instalar el hook desde fuera. Créalo en el panel de Crew:\n  \
          Agent Capabilities → Hooks → nuevo hook\n  Disparador: AgentSpawn\n  Comando: {command}\n\
@@ -315,7 +315,7 @@ pub fn install_session_hook(
 ) -> Result<HookOutcome, MemoryError> {
     let command = hook_command(exe, path_var);
     let Some(path) = hook_file(agent, home) else {
-        return Ok(HookOutcome::ManualSteps(manual_steps(&command)));
+        return Ok(HookOutcome::ManualSteps(kiro_manual_steps(&command)));
     };
     let existing = read_optional(&path)?;
     let merged = match agent {

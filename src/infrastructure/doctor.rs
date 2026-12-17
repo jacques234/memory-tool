@@ -4,6 +4,10 @@
 
 use std::path::Path;
 
+use crate::infrastructure::hooks::{
+    check_session_hook, hook_command, instructions_present, kiro_manual_steps, HookStatus,
+};
+
 use crate::domain::ports::{Embedder, Reranker};
 use crate::infrastructure::agents::{check, Agent, AgentStatus};
 use crate::infrastructure::models::{
@@ -170,6 +174,10 @@ fn check_agents(exe: &Path, home: &Path, checks: &mut Vec<Check>) {
         if status != AgentStatus::NotConfigured {
             none_configured = false;
         }
+        let wired = matches!(
+            status,
+            AgentStatus::Configured | AgentStatus::PointsElsewhere(_)
+        );
         checks.push(match status {
             AgentStatus::Configured => pass(&name, "configurado"),
             AgentStatus::NotConfigured => pass(&name, "no configurado (opcional)"),
@@ -186,6 +194,9 @@ fn check_agents(exe: &Path, home: &Path, checks: &mut Vec<Check>) {
                 fix: Some("corrige el archivo de configuración del agente".into()),
             },
         });
+        if wired {
+            check_lifecycle(label, agent, exe, home, checks);
+        }
     }
     if none_configured {
         checks.push(Check {
@@ -213,4 +224,49 @@ pub fn run_checks(data_dir: &Path, exe: &Path, home: &Path, cwd: &Path) -> Vec<C
     check_agents(exe, home, &mut checks);
     checks.push(check_project(cwd));
     checks
+}
+
+fn warn(name: String, detail: impl Into<String>, fix: impl Into<String>) -> Check {
+    Check {
+        name,
+        level: Level::Warn,
+        detail: detail.into(),
+        fix: Some(fix.into()),
+    }
+}
+
+/// Hook and instruction lines for an agent whose MCP server is configured.
+/// Only ever warnings: a missing hook does not break the tool.
+fn check_lifecycle(label: &str, agent: Agent, exe: &Path, home: &Path, checks: &mut Vec<Check>) {
+    let setup = format!("memory-tool setup {label}");
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let hook = format!("hook {label}");
+    checks.push(match check_session_hook(agent, exe, home, &path_var) {
+        HookStatus::Installed => pass(&hook, "contexto al inicio de sesión instalado"),
+        HookStatus::Missing if matches!(agent, Agent::Kiro) => warn(
+            hook,
+            "no se encuentra el hook en ~/.kiro/crew",
+            kiro_manual_steps(&hook_command(exe, &path_var)),
+        ),
+        HookStatus::Missing => warn(hook, "hook de inicio no instalado", setup.clone()),
+        HookStatus::PointsElsewhere(command) => warn(
+            hook,
+            format!("el hook ejecuta otro comando: {command}"),
+            setup.clone(),
+        ),
+        HookStatus::Unreadable(why) => warn(hook, why, setup.clone()),
+    });
+    let name = format!("instrucciones {label}");
+    let override_file = home.join(".codex").join("AGENTS.override.md");
+    checks.push(if matches!(agent, Agent::Codex) && override_file.exists() {
+        warn(
+            name,
+            "Codex lee AGENTS.override.md en lugar de AGENTS.md: las instrucciones no se aplican",
+            "renombra o elimina ~/.codex/AGENTS.override.md, o copia allí el bloque de memory-tool",
+        )
+    } else if instructions_present(agent, home) {
+        pass(&name, "instrucciones presentes")
+    } else {
+        warn(name, "instrucciones no instaladas", setup)
+    });
 }
