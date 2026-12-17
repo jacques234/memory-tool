@@ -1,7 +1,7 @@
 use memory_tool::domain::error::MemoryError;
 use memory_tool::infrastructure::agents::{
-    check, configure, find_on_path, merge_codex_config, merge_kiro_config, Agent, AgentStatus,
-    SetupOutcome,
+    check, configure, configure_with, find_on_path, merge_claude_config, merge_codex_config,
+    merge_kiro_config, Agent, AgentStatus, SetupOutcome,
 };
 use std::path::Path;
 
@@ -211,4 +211,222 @@ fn check_codex_reads_config_toml() -> TestResult {
         AgentStatus::Configured
     );
     Ok(())
+}
+
+#[test]
+fn claude_merge_keeps_everything_and_order() -> TestResult {
+    let existing = r#"{"zeta":1,"alpha":{"k":true},"mcpServers":{"b":{"command":"x"},"a":{"command":"y"}},"omega":[1]}"#;
+    let out = merge_claude_config(Some(existing), Path::new("/bin/mt"))?;
+    let v = kiro_json(&out)?;
+    let keys: Vec<&str> = v
+        .as_object()
+        .map(|o| o.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    assert_eq!(keys, ["zeta", "alpha", "mcpServers", "omega"]);
+    let servers: Vec<&str> = v["mcpServers"]
+        .as_object()
+        .map(|o| o.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    assert_eq!(servers, ["b", "a", "memory-tool"]);
+    assert_eq!(v["alpha"]["k"], true);
+    assert_eq!(v["mcpServers"]["memory-tool"]["type"], "stdio");
+    assert_eq!(v["mcpServers"]["memory-tool"]["command"], "/bin/mt");
+    assert_eq!(
+        v["mcpServers"]["memory-tool"]["args"],
+        serde_json::json!(["mcp"])
+    );
+    assert_eq!(out, merge_claude_config(Some(&out), Path::new("/bin/mt"))?);
+    Ok(())
+}
+
+#[test]
+fn claude_merge_refuses_bad_shapes() {
+    for bad in ["{no json", "[1]", r#"{"mcpServers":[]}"#] {
+        let r = merge_claude_config(Some(bad), Path::new("/bin/mt"));
+        assert!(matches!(r, Err(MemoryError::Config(_))), "{bad}");
+    }
+}
+
+#[test]
+fn kiro_merge_preserves_key_order() -> TestResult {
+    let existing = r#"{"z":1,"mcpServers":{"o":{"command":"x"}},"a":2}"#;
+    let v = kiro_json(&merge_kiro_config(Some(existing), Path::new("/bin/mt"))?)?;
+    let keys: Vec<&str> = v
+        .as_object()
+        .map(|o| o.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    assert_eq!(keys, ["z", "mcpServers", "a"]);
+    Ok(())
+}
+
+#[test]
+fn configure_claude_without_cli_writes_claude_json() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let empty = tempfile::tempdir()?;
+    let exe = Path::new(SPACED);
+    let out = configure_with(
+        Agent::ClaudeCode,
+        exe,
+        home.path(),
+        empty.path().as_os_str(),
+    )?;
+    assert!(matches!(out, SetupOutcome::Configured(_)));
+    assert_eq!(
+        check(Agent::ClaudeCode, exe, home.path()),
+        AgentStatus::Configured
+    );
+    Ok(())
+}
+
+#[test]
+fn configure_claude_refuses_bad_file_untouched() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let empty = tempfile::tempdir()?;
+    std::fs::write(home.path().join(".claude.json"), "{no json")?;
+    let r = configure_with(
+        Agent::ClaudeCode,
+        Path::new("/bin/mt"),
+        home.path(),
+        empty.path().as_os_str(),
+    );
+    assert!(matches!(r, Err(MemoryError::Config(_))));
+    assert_eq!(
+        std::fs::read_to_string(home.path().join(".claude.json"))?,
+        "{no json"
+    );
+    Ok(())
+}
+
+#[test]
+fn configure_twice_keeps_pristine_backup() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let settings = home.path().join(".kiro").join("settings");
+    std::fs::create_dir_all(&settings)?;
+    let original = r#"{"mcpServers":{"otro":{"command":"x"}}}"#;
+    std::fs::write(settings.join("mcp.json"), original)?;
+    configure(Agent::Kiro, Path::new("/bin/mt"), home.path())?;
+    let after_first = std::fs::read_to_string(settings.join("mcp.json"))?;
+    configure(Agent::Kiro, Path::new("/bin/mt"), home.path())?;
+    assert_eq!(
+        std::fs::read_to_string(settings.join("mcp.json.bak"))?,
+        original
+    );
+    assert_eq!(
+        std::fs::read_to_string(settings.join("mcp.json"))?,
+        after_first
+    );
+    // Una segunda ejecución con otra ruta tampoco pisa el .bak original.
+    configure(Agent::Kiro, Path::new("/bin/other"), home.path())?;
+    assert_eq!(
+        std::fs::read_to_string(settings.join("mcp.json.bak"))?,
+        original
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+mod shims {
+    use super::*;
+
+    /// Shim que registra su línea de argumentos; falla con `fail_msg` si se indica.
+    fn make_shim(dir: &Path, name: &str, script_tail: &str) -> std::io::Result<()> {
+        let body = format!("@echo off\r\n>> \"%~dp0argv.txt\" echo %*\r\n{script_tail}");
+        std::fs::write(dir.join(name), body)
+    }
+
+    fn argv(dir: &Path) -> Result<Vec<String>, std::io::Error> {
+        Ok(std::fs::read_to_string(dir.join("argv.txt"))?
+            .lines()
+            .map(|l| l.trim_end().to_string())
+            .collect())
+    }
+
+    #[test]
+    fn claude_cli_receives_exact_args_with_spaces() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("npm dir");
+        std::fs::create_dir_all(&bin)?;
+        make_shim(&bin, "claude.cmd", "exit /b 0\r\n")?;
+        let home = tempfile::tempdir()?;
+        let out = configure_with(
+            Agent::ClaudeCode,
+            Path::new(SPACED),
+            home.path(),
+            bin.as_os_str(),
+        )?;
+        assert!(matches!(out, SetupOutcome::Configured(_)));
+        assert_eq!(
+            argv(&bin)?,
+            [format!(
+                "mcp add --scope user memory-tool -- \"{SPACED}\" mcp"
+            )]
+        );
+        assert!(!home.path().join(".claude.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn codex_cli_receives_exact_args_with_spaces() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("npm dir");
+        std::fs::create_dir_all(&bin)?;
+        make_shim(&bin, "codex.cmd", "exit /b 0\r\n")?;
+        let home = tempfile::tempdir()?;
+        configure_with(
+            Agent::Codex,
+            Path::new(SPACED),
+            home.path(),
+            bin.as_os_str(),
+        )?;
+        assert_eq!(
+            argv(&bin)?,
+            [format!("mcp add memory-tool -- \"{SPACED}\" mcp")]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn existing_entry_is_removed_then_added() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("npm dir");
+        std::fs::create_dir_all(&bin)?;
+        // El primer `add` falla con "already exists"; tras `remove` funciona.
+        let tail = "if \"%2\"==\"remove\" (echo.>\"%~dp0removed\" & exit /b 0)\r\n\
+                    if \"%2\"==\"add\" if not exist \"%~dp0removed\" (echo already exists 1>&2 & exit /b 1)\r\n";
+        make_shim(&bin, "codex.cmd", tail)?;
+        let home = tempfile::tempdir()?;
+        configure_with(
+            Agent::Codex,
+            Path::new("/bin/mt"),
+            home.path(),
+            bin.as_os_str(),
+        )?;
+        let lines = argv(&bin)?;
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].starts_with("mcp add"));
+        assert!(lines[1].starts_with("mcp remove"));
+        assert!(lines[2].starts_with("mcp add"));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_add_reports_stderr_and_does_not_remove() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("npm dir");
+        std::fs::create_dir_all(&bin)?;
+        make_shim(&bin, "claude.cmd", "echo boom reason 1>&2\r\nexit /b 1\r\n")?;
+        let home = tempfile::tempdir()?;
+        let r = configure_with(
+            Agent::ClaudeCode,
+            Path::new("/bin/mt"),
+            home.path(),
+            bin.as_os_str(),
+        );
+        match r {
+            Err(MemoryError::Config(m)) => assert!(m.contains("boom reason"), "{m}"),
+            other => panic!("inesperado: {other:?}"),
+        }
+        assert_eq!(argv(&bin)?.len(), 1);
+        Ok(())
+    }
 }

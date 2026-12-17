@@ -39,27 +39,43 @@ pub fn find_on_path(name: &str, path_var: &OsStr, cwd: &Path) -> Option<PathBuf>
     which::which_in(name, Some(path_var), cwd).ok()
 }
 
-pub fn merge_kiro_config(existing: Option<&str>, exe: &Path) -> Result<String, MemoryError> {
+fn merge_json_config(
+    existing: Option<&str>,
+    exe: &Path,
+    label: &str,
+    stdio_type: bool,
+) -> Result<String, MemoryError> {
     let mut root = match existing {
         Some(text) if !text.trim().is_empty() => serde_json::from_str::<Value>(text)
-            .map_err(|e| cfg_err(format!("el JSON de Kiro no se puede leer: {e}")))?,
+            .map_err(|e| cfg_err(format!("el JSON de {label} no se puede leer: {e}")))?,
         _ => Value::Object(Map::new()),
     };
     let obj = root
         .as_object_mut()
-        .ok_or_else(|| cfg_err("el JSON de Kiro no es un objeto"))?;
+        .ok_or_else(|| cfg_err(format!("el JSON de {label} no es un objeto")))?;
     let servers = obj
         .entry("mcpServers")
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
-        .ok_or_else(|| cfg_err("\"mcpServers\" de Kiro no es un objeto"))?;
-    servers.insert(
-        SERVER_NAME.to_string(),
-        json!({ "command": exe.to_string_lossy(), "args": ["mcp"] }),
-    );
+        .ok_or_else(|| cfg_err(format!("\"mcpServers\" de {label} no es un objeto")))?;
+    let mut entry = Map::new();
+    if stdio_type {
+        entry.insert("type".into(), json!("stdio"));
+    }
+    entry.insert("command".into(), json!(exe.to_string_lossy()));
+    entry.insert("args".into(), json!(["mcp"]));
+    servers.insert(SERVER_NAME.to_string(), Value::Object(entry));
     serde_json::to_string_pretty(&root)
         .map(|s| s + "\n")
         .map_err(|e| cfg_err(e.to_string()))
+}
+
+pub fn merge_kiro_config(existing: Option<&str>, exe: &Path) -> Result<String, MemoryError> {
+    merge_json_config(existing, exe, "Kiro", false)
+}
+
+pub fn merge_claude_config(existing: Option<&str>, exe: &Path) -> Result<String, MemoryError> {
+    merge_json_config(existing, exe, "Claude Code", true)
 }
 
 pub fn merge_codex_config(existing: Option<&str>, exe: &Path) -> Result<String, MemoryError> {
@@ -93,17 +109,24 @@ fn read_optional(path: &Path) -> Result<Option<String>, MemoryError> {
     }
 }
 
-/// Escribe `new_text` en `path`, guardando `<archivo>.bak` si ya existía.
+/// Escribe `new_text` en `path`. No escribe si no cambia nada; guarda
+/// `<archivo>.bak` solo si todavía no existe, para conservar el original.
 fn write_with_backup(
     path: &Path,
     existing: Option<&str>,
     new_text: &str,
 ) -> Result<(), MemoryError> {
+    if existing == Some(new_text) {
+        return Ok(());
+    }
     let io = |e: std::io::Error| cfg_err(format!("{}: {e}", path.display()));
     if let Some(old) = existing {
         let mut bak = path.as_os_str().to_owned();
         bak.push(".bak");
-        fs::write(PathBuf::from(bak), old).map_err(io)?;
+        let bak = PathBuf::from(bak);
+        if !bak.exists() {
+            fs::write(bak, old).map_err(io)?;
+        }
     }
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(io)?;
@@ -123,52 +146,57 @@ fn claude_path(home: &Path) -> PathBuf {
     home.join(".claude.json")
 }
 
-fn is_shim(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
-}
-
-/// Ejecuta una herramienta externa; cada argumento va por separado.
-fn run_tool(tool: &Path, args: &[&OsStr]) -> Result<bool, MemoryError> {
-    let mut cmd = if is_shim(tool) {
-        let mut c = Command::new("cmd");
-        c.arg("/C").arg(tool);
-        c
+/// Ejecuta una herramienta externa (`Command` resuelve los shims `.cmd` con el
+/// escapado correcto); cada argumento va por separado. Si falla devuelve el
+/// stderr recortado.
+fn run_tool(tool: &Path, args: &[&OsStr]) -> Result<(), String> {
+    let out = Command::new(tool)
+        .args(args)
+        .output()
+        .map_err(|e| format!("no se pudo ejecutar {}: {e}", tool.display()))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let detail = if stderr.trim().is_empty() {
+        stdout
     } else {
-        Command::new(tool)
+        stderr
     };
-    cmd.args(args);
-    cmd.output()
-        .map(|o| o.status.success())
-        .map_err(|e| cfg_err(format!("no se pudo ejecutar {}: {e}", tool.display())))
+    Err(detail.trim().to_string())
 }
 
-fn locate(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
+fn locate(name: &str, path_var: &OsStr) -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
-    find_on_path(name, &path_var, &cwd)
+    find_on_path(name, path_var, &cwd)
 }
 
-/// Quita y vuelve a añadir el servidor con la CLI del agente.
+/// Registra el servidor con la CLI del agente. Primero `add`; solo si ya
+/// existía se hace `remove` y `add` de nuevo, para no dejar al usuario sin entrada.
 fn configure_with_cli(
     tool: &Path,
     remove: &[&str],
     add_prefix: &[&str],
     exe: &Path,
 ) -> Result<(), MemoryError> {
-    let remove: Vec<&OsStr> = remove.iter().map(OsStr::new).collect();
-    let _ = run_tool(tool, &remove); // si no existía, el fallo es esperado
     let mut add: Vec<&OsStr> = add_prefix.iter().map(OsStr::new).collect();
     add.push(exe.as_os_str());
     add.push(OsStr::new("mcp"));
-    if run_tool(tool, &add)? {
-        Ok(())
-    } else {
-        Err(cfg_err(format!(
-            "{} no pudo registrar el servidor",
+    let fail = |detail: String| {
+        cfg_err(format!(
+            "{} no pudo registrar el servidor: {detail}",
             tool.display()
-        )))
+        ))
+    };
+    match run_tool(tool, &add) {
+        Ok(()) => Ok(()),
+        Err(first) if first.to_lowercase().contains("already exists") => {
+            let remove: Vec<&OsStr> = remove.iter().map(OsStr::new).collect();
+            run_tool(tool, &remove).map_err(fail)?;
+            run_tool(tool, &add).map_err(fail)
+        }
+        Err(first) => Err(fail(first)),
     }
 }
 
@@ -187,9 +215,20 @@ fn merge_file(
 }
 
 pub fn configure(agent: Agent, exe: &Path, home: &Path) -> Result<SetupOutcome, MemoryError> {
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    configure_with(agent, exe, home, &path_var)
+}
+
+/// Como `configure`, pero con el `PATH` en el que buscar `claude` y `codex`.
+pub fn configure_with(
+    agent: Agent,
+    exe: &Path,
+    home: &Path,
+    path_var: &OsStr,
+) -> Result<SetupOutcome, MemoryError> {
     match agent {
         Agent::Kiro => merge_file(&kiro_path(home), exe, merge_kiro_config),
-        Agent::Codex => match locate("codex") {
+        Agent::Codex => match locate("codex", path_var) {
             Some(tool) => {
                 configure_with_cli(
                     &tool,
@@ -203,7 +242,7 @@ pub fn configure(agent: Agent, exe: &Path, home: &Path) -> Result<SetupOutcome, 
             }
             None => merge_file(&codex_path(home), exe, merge_codex_config),
         },
-        Agent::ClaudeCode => match locate("claude") {
+        Agent::ClaudeCode => match locate("claude", path_var) {
             Some(tool) => {
                 configure_with_cli(
                     &tool,
@@ -215,10 +254,7 @@ pub fn configure(agent: Agent, exe: &Path, home: &Path) -> Result<SetupOutcome, 
                     "registrado con \"claude mcp add\"".into(),
                 ))
             }
-            None => Ok(SetupOutcome::ManualCommand(format!(
-                "claude mcp add --scope user {SERVER_NAME} -- \"{}\" mcp",
-                exe.display()
-            ))),
+            None => merge_file(&claude_path(home), exe, merge_claude_config),
         },
     }
 }
