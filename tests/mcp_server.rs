@@ -112,7 +112,15 @@ fn test_store_then_search_roundtrip() -> Result<(), TestError> {
     keys.sort();
     assert_eq!(
         keys,
-        ["content", "created_at", "id", "metadata", "project_id"]
+        [
+            "content",
+            "created_at",
+            "id",
+            "kind",
+            "metadata",
+            "project_id",
+            "updated_at"
+        ]
     );
     assert_eq!(memory["project_id"], "proyecto-A");
     assert_eq!(memory["metadata"], json!({"source": "notes"}));

@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use memory_tool::domain::error::MemoryError;
-use memory_tool::domain::models::Memory;
+use memory_tool::domain::models::{Kind, Memory};
 use memory_tool::infrastructure::store::Store;
 use serde_json::Value;
 
@@ -16,12 +16,15 @@ pub fn temp_store(model: &str, dim: usize) -> Result<(tempfile::TempDir, Store),
 }
 
 pub fn memory(project: &str, content: &str, metadata: Value) -> Memory {
+    let now = chrono::Utc::now().to_rfc3339();
     Memory {
         id: uuid::Uuid::new_v4().to_string(),
         project_id: project.to_string(),
+        kind: Kind::Project,
         content: content.to_string(),
         metadata,
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: now.clone(),
+        updated_at: now,
     }
 }
 

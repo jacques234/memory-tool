@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
 use crate::domain::error::MemoryError;
-use crate::domain::models::{Memory, SearchHit};
+use crate::domain::models::{Kind, Memory, SearchHit};
 use crate::domain::ports::{Embedder, Reranker};
 use crate::infrastructure::store::{ChunkRow, Store};
 use crate::services::chunking::split_into_chunks;
@@ -90,9 +90,11 @@ impl MemoryService {
         let memory = Memory {
             id: uuid::Uuid::new_v4().to_string(),
             project_id: project_id.to_string(),
+            kind: Kind::Project,
             content: content.to_string(),
             metadata,
             created_at: created_at.to_rfc3339(),
+            updated_at: created_at.to_rfc3339(),
         };
         let chunks: Vec<(String, Vec<f32>)> = texts.into_iter().zip(embeddings).collect();
         self.store.insert_memory(&memory, &chunks)?;

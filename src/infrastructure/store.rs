@@ -1,12 +1,15 @@
 use std::path::Path;
+use std::time::Duration;
 
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{
+    params, params_from_iter, Connection, OptionalExtension, Transaction, TransactionBehavior,
+};
 use serde_json::Value;
 
 use crate::domain::error::MemoryError;
-use crate::domain::models::Memory;
+use crate::domain::models::{Kind, Memory};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const MIGRATION_1: &str = "
 CREATE TABLE memories (
@@ -38,6 +41,16 @@ CREATE TRIGGER chunks_ad AFTER DELETE ON chunks BEGIN
 END;
 ";
 
+const MIGRATION_2: &str = "
+ALTER TABLE memories ADD COLUMN kind TEXT NOT NULL DEFAULT 'project'
+  CHECK (kind IN ('project','decision','gotcha','command','preference'));
+ALTER TABLE memories ADD COLUMN updated_at TEXT;
+UPDATE memories SET updated_at = created_at;
+UPDATE memories SET kind = json_extract(metadata, '$.type')
+  WHERE json_extract(metadata, '$.type') IN ('project','decision','gotcha','command','preference');
+CREATE INDEX memories_project_kind_idx ON memories(project_id, kind, updated_at);
+";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChunkRow {
     pub chunk_id: i64,
@@ -45,7 +58,16 @@ pub struct ChunkRow {
     pub text: String,
     pub embedding: Vec<f32>,
     pub metadata: Value,
+    pub kind: Kind,
     pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ListFilter {
+    pub project_id: Option<String>,
+    pub kind: Option<Kind>,
+    pub limit: Option<usize>,
 }
 
 pub struct Store {
@@ -71,8 +93,31 @@ fn parse_json(s: &str) -> Value {
 }
 
 const CHUNK_SELECT: &str =
-    "SELECT c.id, c.memory_id, c.text, c.embedding, m.metadata, m.created_at \
+    "SELECT c.id, c.memory_id, c.text, c.embedding, m.metadata, m.created_at, m.kind, m.updated_at \
      FROM chunks c JOIN memories m ON m.id = c.memory_id";
+
+fn kind_col(r: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Kind> {
+    let s: String = r.get(idx)?;
+    Kind::parse(&s).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
+const MEMORY_SELECT: &str =
+    "SELECT id, project_id, kind, content, metadata, created_at, updated_at FROM memories";
+
+fn memory_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
+    let meta: String = r.get(4)?;
+    Ok(Memory {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        kind: kind_col(r, 2)?,
+        content: r.get(3)?,
+        metadata: parse_json(&meta),
+        created_at: r.get(5)?,
+        updated_at: r.get(6)?,
+    })
+}
 
 fn chunk_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChunkRow> {
     let blob: Vec<u8> = r.get(3)?;
@@ -84,6 +129,8 @@ fn chunk_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChunkRow> {
         embedding: decode(&blob),
         metadata: parse_json(&meta),
         created_at: r.get(5)?,
+        kind: kind_col(r, 6)?,
+        updated_at: r.get(7)?,
     })
 }
 
@@ -107,6 +154,33 @@ fn placeholders(n: usize) -> String {
     vec!["?"; n].join(",")
 }
 
+/// Opens the connection with WAL, foreign keys and the given busy timeout.
+fn connect(path: &Path, busy_timeout: Duration) -> Result<Connection, MemoryError> {
+    let conn = Connection::open(path).map_err(db)?;
+    conn.busy_timeout(busy_timeout).map_err(db)?;
+    enable_wal(&conn)?;
+    conn.pragma_update(None, "foreign_keys", "ON").map_err(db)?;
+    Ok(conn)
+}
+
+/// Applies pending migrations (v0 -> 1 -> 2) inside the caller's IMMEDIATE transaction.
+fn migrate(tx: &Transaction<'_>) -> Result<(), MemoryError> {
+    let version: i64 = tx
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(db)?;
+    if version < 1 {
+        tx.execute_batch(MIGRATION_1).map_err(db)?;
+    }
+    if version < 2 {
+        tx.execute_batch(MIGRATION_2).map_err(db)?;
+    }
+    if version < SCHEMA_VERSION {
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .map_err(db)?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(
         path: &Path,
@@ -116,24 +190,12 @@ impl Store {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| MemoryError::Storage(e.to_string()))?;
         }
-        let mut conn = Connection::open(path).map_err(db)?;
-        conn.busy_timeout(std::time::Duration::from_millis(5000))
-            .map_err(db)?;
-        enable_wal(&conn)?;
-        conn.pragma_update(None, "foreign_keys", "ON").map_err(db)?;
-
+        let mut conn = connect(path, Duration::from_millis(5000))?;
         // IMMEDIATE + re-check so concurrent first opens migrate only once.
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db)?;
-        let version: i64 = tx
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .map_err(db)?;
-        if version == 0 {
-            tx.execute_batch(MIGRATION_1).map_err(db)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-                .map_err(db)?;
-        }
+        migrate(&tx)?;
         let stored: Option<String> = tx
             .query_row(
                 "SELECT value FROM meta WHERE key='embedding_model'",
@@ -173,6 +235,38 @@ impl Store {
         Ok(Store { conn, dimension })
     }
 
+    /// Opens an existing database without creating it and without checking the
+    /// embedding model. Returns `None` when the file does not exist.
+    pub fn open_existing(
+        path: &Path,
+        busy_timeout: Duration,
+    ) -> Result<Option<Store>, MemoryError> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let mut conn = connect(path, busy_timeout)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+        migrate(&tx)?;
+        let stored: Option<String> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key='embedding_dimension'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db)?;
+        let dimension = match stored {
+            Some(d) => d
+                .parse::<usize>()
+                .map_err(|e| MemoryError::Storage(e.to_string()))?,
+            None => 0,
+        };
+        tx.commit().map_err(db)?;
+        Ok(Some(Store { conn, dimension }))
+    }
+
     pub fn schema_version(&self) -> Result<i64, MemoryError> {
         self.conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
@@ -209,8 +303,16 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db)?;
         tx.execute(
-            "INSERT INTO memories(id, project_id, content, metadata, created_at) VALUES (?1,?2,?3,?4,?5)",
-            params![memory.id, memory.project_id, memory.content, metadata, memory.created_at],
+            "INSERT INTO memories(id, project_id, kind, content, metadata, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                memory.id,
+                memory.project_id,
+                memory.kind.as_str(),
+                memory.content,
+                metadata,
+                memory.created_at,
+                memory.updated_at
+            ],
         )
         .map_err(db)?;
         {
@@ -290,23 +392,119 @@ impl Store {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let sql = format!(
-            "SELECT id, project_id, content, metadata, created_at FROM memories WHERE id IN ({})",
-            placeholders(ids.len())
-        );
+        let sql = format!("{MEMORY_SELECT} WHERE id IN ({})", placeholders(ids.len()));
         let mut stmt = self.conn.prepare(&sql).map_err(db)?;
         let rows = stmt
-            .query_map(params_from_iter(ids.iter()), |r| {
-                let meta: String = r.get(3)?;
-                Ok(Memory {
-                    id: r.get(0)?,
-                    project_id: r.get(1)?,
-                    content: r.get(2)?,
-                    metadata: parse_json(&meta),
-                    created_at: r.get(4)?,
-                })
-            })
+            .query_map(params_from_iter(ids.iter()), memory_row)
             .map_err(db)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(db)
+    }
+
+    pub fn get_memory(&self, id: &str) -> Result<Option<Memory>, MemoryError> {
+        let sql = format!("{MEMORY_SELECT} WHERE id = ?1");
+        self.conn
+            .query_row(&sql, params![id], memory_row)
+            .optional()
+            .map_err(db)
+    }
+
+    /// Rewrites kind, content, metadata and updated_at. When `chunks` is `Some`
+    /// the memory's chunks are replaced (FTS follows through the triggers).
+    pub fn update_memory(
+        &mut self,
+        memory: &Memory,
+        chunks: Option<&[(String, Vec<f32>)]>,
+    ) -> Result<(), MemoryError> {
+        if let Some((_, e)) = chunks
+            .into_iter()
+            .flatten()
+            .find(|(_, e)| e.len() != self.dimension)
+        {
+            return Err(MemoryError::InvalidInput(format!(
+                "dimensión de embedding {} distinta de la registrada {}",
+                e.len(),
+                self.dimension
+            )));
+        }
+        let metadata = serde_json::to_string(&memory.metadata)
+            .map_err(|e| MemoryError::Storage(e.to_string()))?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+        let n = tx
+            .execute(
+                "UPDATE memories SET kind = ?2, content = ?3, metadata = ?4, updated_at = ?5 WHERE id = ?1",
+                params![
+                    memory.id,
+                    memory.kind.as_str(),
+                    memory.content,
+                    metadata,
+                    memory.updated_at
+                ],
+            )
+            .map_err(db)?;
+        if n == 0 {
+            return Err(MemoryError::InvalidInput(format!(
+                "no existe la memoria {}",
+                memory.id
+            )));
+        }
+        if let Some(chunks) = chunks {
+            tx.execute(
+                "DELETE FROM chunks WHERE memory_id = ?1",
+                params![memory.id],
+            )
+            .map_err(db)?;
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO chunks(memory_id, project_id, ord, text, embedding) VALUES (?1,?2,?3,?4,?5)",
+                )
+                .map_err(db)?;
+            for (ord, (text, emb)) in chunks.iter().enumerate() {
+                stmt.execute(params![
+                    memory.id,
+                    memory.project_id,
+                    ord as i64,
+                    text,
+                    encode(emb)
+                ])
+                .map_err(db)?;
+            }
+        }
+        tx.commit().map_err(db)
+    }
+
+    pub fn list_memories(&self, filter: &ListFilter) -> Result<Vec<Memory>, MemoryError> {
+        let mut sql = format!("{MEMORY_SELECT} WHERE 1=1");
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(p) = &filter.project_id {
+            sql.push_str(" AND project_id = ?");
+            args.push(p.clone().into());
+        }
+        if let Some(k) = filter.kind {
+            sql.push_str(" AND kind = ?");
+            args.push(k.as_str().to_string().into());
+        }
+        sql.push_str(" ORDER BY updated_at DESC, id");
+        if let Some(limit) = filter.limit {
+            sql.push_str(" LIMIT ?");
+            args.push((limit as i64).into());
+        }
+        let mut stmt = self.conn.prepare(&sql).map_err(db)?;
+        let rows = stmt
+            .query_map(params_from_iter(args.iter()), memory_row)
+            .map_err(db)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db)
+    }
+
+    pub fn content_exists(&self, project_id: &str, content: &str) -> Result<bool, MemoryError> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM memories WHERE project_id = ?1 AND content = ?2)",
+                params![project_id, content],
+                |r| r.get(0),
+            )
+            .map_err(db)
     }
 }
