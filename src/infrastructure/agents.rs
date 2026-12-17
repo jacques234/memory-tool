@@ -100,7 +100,7 @@ pub fn merge_codex_config(existing: Option<&str>, exe: &Path) -> Result<String, 
     Ok(doc.to_string())
 }
 
-fn read_optional(path: &Path) -> Result<Option<String>, MemoryError> {
+pub(crate) fn read_optional(path: &Path) -> Result<Option<String>, MemoryError> {
     match fs::read_to_string(path) {
         Ok(s) => Ok(Some(s)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -155,7 +155,7 @@ fn copy_permissions(_original: &Path, _temp: &Path) -> std::io::Result<()> {
 /// Escribe `new_text` en `path` de forma atómica. No escribe si no cambia
 /// nada; guarda `<archivo>.bak` solo si todavía no existe, para conservar el
 /// original.
-fn write_with_backup(
+pub(crate) fn write_with_backup(
     path: &Path,
     existing: Option<&str>,
     new_text: &str,

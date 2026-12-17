@@ -12,6 +12,9 @@ use crate::domain::error::MemoryError;
 use crate::domain::models::Kind;
 use crate::infrastructure::agents::{configure, restart_note, Agent, SetupOutcome};
 use crate::infrastructure::doctor::{passed, run_checks, Level};
+use crate::infrastructure::hooks::{
+    hook_command, install_instructions, install_session_hook, HookOutcome, InstructionOutcome,
+};
 use crate::infrastructure::models::{
     download_models, FastEmbedder, FastReranker, EMBEDDING_DIMENSION, EMBEDDING_MODEL_ID,
 };
@@ -187,9 +190,48 @@ fn run_setup(agent: Agent) -> Result<(), MemoryError> {
     eprintln!("Descargando modelos en {} ...", models_dir(&dir).display());
     download_models(&models_dir(&dir))?;
     let exe = std::env::current_exe().map_err(io_err)?;
-    let SetupOutcome::Configured(detail) = configure(agent, &exe, &home_dir()?)?;
+    let home = home_dir()?;
+    let SetupOutcome::Configured(detail) = configure(agent, &exe, &home)?;
     println!("Configurado: {detail}");
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let mut failed = false;
+    match install_session_hook(agent, &exe, &home, &path_var) {
+        Ok(HookOutcome::Installed(msg) | HookOutcome::Unchanged(msg)) => {
+            println!("{msg}");
+            if matches!(agent, Agent::Codex) {
+                println!("Codex pedirá aprobar el hook la primera vez: ábrelo y usa /hooks.");
+            }
+        }
+        Ok(HookOutcome::ManualSteps(text)) => println!("{text}"),
+        Err(e) => {
+            eprintln!("No se pudo instalar el hook de inicio: {e}");
+            failed = true;
+        }
+    }
+    if !hook_command(&exe, &path_var).starts_with("memory-tool ") {
+        println!(
+            "El ejecutable no está en el PATH: el hook usa la ruta completa y puede no \
+             funcionar si el agente lo lanza con PowerShell. Instálalo con \"cargo install \
+             --path . --locked\" para que quede en el PATH."
+        );
+    }
+    match install_instructions(agent, &home) {
+        Ok(
+            InstructionOutcome::Written(msg)
+            | InstructionOutcome::Unchanged(msg)
+            | InstructionOutcome::LeftAlone(msg),
+        ) => println!("{msg}"),
+        Err(e) => {
+            eprintln!("No se pudieron instalar las instrucciones: {e}");
+            failed = true;
+        }
+    }
     println!("{}", restart_note(agent));
+    if failed {
+        return Err(MemoryError::Config(
+            "setup terminó con errores en el hook o las instrucciones".into(),
+        ));
+    }
     Ok(())
 }
 
