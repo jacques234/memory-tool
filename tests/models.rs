@@ -79,7 +79,6 @@ fn reranker_prefers_answer() -> TestResult {
 }
 
 #[test]
-#[ignore]
 fn no_download_when_disallowed() -> TestResult {
     let dir = tempfile::tempdir()?;
     let embedder = FastEmbedder::new(dir.path().to_path_buf(), false);
@@ -94,7 +93,6 @@ fn no_download_when_disallowed() -> TestResult {
 }
 
 #[test]
-#[ignore]
 fn rerank_without_documents_does_not_load_the_model() -> TestResult {
     let dir = tempfile::tempdir()?;
     let reranker = FastReranker::new(dir.path().to_path_buf(), false);
