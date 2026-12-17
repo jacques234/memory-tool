@@ -1,27 +1,42 @@
-//! Installation checks behind `memory-tool doctor`. Read-only: never downloads.
+//! Installation checks behind `memory-tool doctor`. Creates the data folder and
+//! the database if they are missing; never downloads models (only
+//! `doctor --download`, handled in the CLI, does).
 
 use std::path::Path;
 
-use crate::domain::ports::Embedder;
+use crate::domain::ports::{Embedder, Reranker};
 use crate::infrastructure::agents::{check, Agent, AgentStatus};
 use crate::infrastructure::models::{
-    models_present, FastEmbedder, EMBEDDING_DIMENSION, EMBEDDING_MODEL_ID,
+    models_present, FastEmbedder, FastReranker, EMBEDDING_DIMENSION, EMBEDDING_MODEL_ID,
 };
 use crate::infrastructure::paths::{db_path, models_dir};
 use crate::infrastructure::store::Store;
 use crate::services::project::{resolve_project, PROJECT_ENV};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Ok,
+    /// Worth fixing, but does not make `doctor` fail.
+    Warn,
+    Fail,
+}
+
 pub struct Check {
     pub name: String,
-    pub ok: bool,
+    pub level: Level,
     pub detail: String,
     pub fix: Option<String>,
+}
+
+/// Whether `doctor` should exit with success: warnings do not count.
+pub fn passed(checks: &[Check]) -> bool {
+    checks.iter().all(|c| c.level != Level::Fail)
 }
 
 fn pass(name: &str, detail: impl Into<String>) -> Check {
     Check {
         name: name.into(),
-        ok: true,
+        level: Level::Ok,
         detail: detail.into(),
         fix: None,
     }
@@ -30,7 +45,7 @@ fn pass(name: &str, detail: impl Into<String>) -> Check {
 fn fail(name: &str, detail: impl Into<String>, fix: &str) -> Check {
     Check {
         name: name.into(),
-        ok: false,
+        level: Level::Fail,
         detail: detail.into(),
         fix: Some(fix.into()),
     }
@@ -93,6 +108,36 @@ fn check_fts5() -> Check {
     }
 }
 
+/// Loads both models (they load lazily on first use) and runs each once.
+pub fn model_checks(embedder: &dyn Embedder, reranker: &dyn Reranker) -> Vec<Check> {
+    let name = "modelo de embeddings";
+    let expected = embedder.dimension();
+    let embedding = match embedder.embed_query("doctor") {
+        Ok(v) if v.len() == expected => pass(name, format!("carga (dimensión {})", v.len())),
+        Ok(v) => fail(
+            name,
+            format!("dimensión {}, se esperaba {expected}", v.len()),
+            SETUP_FIX,
+        ),
+        Err(e) => fail(name, e.to_string(), SETUP_FIX),
+    };
+    let name = "modelo de re-ranking";
+    let reranking = match reranker.rerank("doctor", &["doctor".to_string()]) {
+        Ok(scores) => match scores.as_slice() {
+            [score] if (0.0..=1.0).contains(score) => {
+                pass(name, format!("carga (puntuación de prueba {score:.3})"))
+            }
+            _ => fail(
+                name,
+                format!("puntuación inesperada: {scores:?}"),
+                SETUP_FIX,
+            ),
+        },
+        Err(e) => fail(name, e.to_string(), SETUP_FIX),
+    };
+    vec![embedding, reranking]
+}
+
 fn check_models(data_dir: &Path, checks: &mut Vec<Check>) {
     let models = models_dir(data_dir);
     let location = std::env::var("HF_HOME")
@@ -107,22 +152,13 @@ fn check_models(data_dir: &Path, checks: &mut Vec<Check>) {
         return;
     }
     checks.push(pass("modelos", format!("presentes en {location}")));
-    let embedder = FastEmbedder::new(models, false);
-    checks.push(match embedder.embed_query("doctor") {
-        Ok(v) if v.len() == EMBEDDING_DIMENSION => pass(
-            "modelo de embeddings",
-            format!("carga (dimensión {})", v.len()),
-        ),
-        Ok(v) => fail(
-            "modelo de embeddings",
-            format!("dimensión {}, se esperaba {EMBEDDING_DIMENSION}", v.len()),
-            SETUP_FIX,
-        ),
-        Err(e) => fail("modelo de embeddings", e.to_string(), SETUP_FIX),
-    });
+    let embedder = FastEmbedder::new(models.clone(), false);
+    let reranker = FastReranker::new(models, false);
+    checks.extend(model_checks(&embedder, &reranker));
 }
 
 fn check_agents(exe: &Path, home: &Path, checks: &mut Vec<Check>) {
+    let mut none_configured = true;
     for (label, agent) in [
         ("claude-code", Agent::ClaudeCode),
         ("codex", Agent::Codex),
@@ -130,21 +166,33 @@ fn check_agents(exe: &Path, home: &Path, checks: &mut Vec<Check>) {
     ] {
         let name = format!("agente {label}");
         let setup = format!("memory-tool setup {label}");
-        checks.push(match check(agent, exe, home) {
+        let status = check(agent, exe, home);
+        if status != AgentStatus::NotConfigured {
+            none_configured = false;
+        }
+        checks.push(match status {
             AgentStatus::Configured => pass(&name, "configurado"),
             AgentStatus::NotConfigured => pass(&name, "no configurado (opcional)"),
             AgentStatus::PointsElsewhere(other) => Check {
                 name,
-                ok: false,
+                level: Level::Fail,
                 detail: format!("apunta a otro ejecutable: {other}"),
                 fix: Some(setup),
             },
             AgentStatus::Unreadable(why) => Check {
                 name,
-                ok: false,
+                level: Level::Fail,
                 detail: why,
                 fix: Some("corrige el archivo de configuración del agente".into()),
             },
+        });
+    }
+    if none_configured {
+        checks.push(Check {
+            name: "agentes".into(),
+            level: Level::Warn,
+            detail: "ningún agente configurado: ejecuta \"memory-tool setup <agente>\"".into(),
+            fix: None,
         });
     }
 }

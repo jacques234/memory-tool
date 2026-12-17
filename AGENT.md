@@ -29,7 +29,7 @@ Objetivo: un único binario `memory-tool` que da memoria vectorial de largo plaz
 - `mcp/`: `mod.rs` (JSON-RPC síncrono) y `tools.rs` (`memory_store`, `memory_search`, `memory_delete`).
 - `tests/`: integración con `HashEmbedder` y reranker falsos (`tests/common`), más `benchmark.rs` y `models.rs` (`--ignored`, modelos reales).
 
-**Regla de dependencia:** `services/` depende de `domain/` y de `infrastructure/` solo a través de los puertos; `domain/` no depende de nada.
+**Regla de dependencia:** `domain/` no depende de nada. `services/` depende de `domain/`; los modelos entran solo por los puertos `Embedder` y `Reranker`, pero el almacenamiento no tiene puerto: `services/memory_service.rs` usa directamente `infrastructure::store::Store` (y `ChunkRow`). `cli.rs` (`build_service`) monta el servicio con las implementaciones concretas y `mcp/` lo recibe ya construido.
 
 ## Estado actual
 

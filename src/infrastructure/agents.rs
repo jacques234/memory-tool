@@ -19,7 +19,6 @@ pub enum Agent {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SetupOutcome {
     Configured(String),
-    ManualCommand(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -109,8 +108,53 @@ fn read_optional(path: &Path) -> Result<Option<String>, MemoryError> {
     }
 }
 
-/// Escribe `new_text` en `path`. No escribe si no cambia nada; guarda
-/// `<archivo>.bak` solo si todavía no existe, para conservar el original.
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Escribe `text` en `<path>.memory-tool.tmp` y lo renombra sobre `path`, así
+/// quien lea `path` ve el archivo viejo o el nuevo, nunca uno a medias. En
+/// Windows `fs::rename` reemplaza el destino. Si algo falla, borra el temporal.
+fn replace_atomically(path: &Path, text: &str) -> std::io::Result<()> {
+    let temp = sibling(path, ".memory-tool.tmp");
+    let result = write_temp(&temp, text)
+        .and_then(|()| copy_permissions(path, &temp))
+        .and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn write_temp(temp: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = fs::File::create(temp)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
+}
+
+/// En Unix el temporal hereda los permisos del original (p. ej. 0600 en
+/// `~/.claude.json`); si el original no existe no hay nada que copiar.
+#[cfg(unix)]
+fn copy_permissions(original: &Path, temp: &Path) -> std::io::Result<()> {
+    match fs::metadata(original) {
+        Ok(meta) => fs::set_permissions(temp, meta.permissions()),
+        Err(_) => Ok(()),
+    }
+}
+
+/// En Windows solo existe el atributo de solo lectura; no se copia para poder
+/// borrar el temporal si el reemplazo falla.
+#[cfg(not(unix))]
+fn copy_permissions(_original: &Path, _temp: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Escribe `new_text` en `path` de forma atómica. No escribe si no cambia
+/// nada; guarda `<archivo>.bak` solo si todavía no existe, para conservar el
+/// original.
 fn write_with_backup(
     path: &Path,
     existing: Option<&str>,
@@ -121,9 +165,7 @@ fn write_with_backup(
     }
     let io = |e: std::io::Error| cfg_err(format!("{}: {e}", path.display()));
     if let Some(old) = existing {
-        let mut bak = path.as_os_str().to_owned();
-        bak.push(".bak");
-        let bak = PathBuf::from(bak);
+        let bak = sibling(path, ".bak");
         if !bak.exists() {
             fs::write(bak, old).map_err(io)?;
         }
@@ -131,7 +173,7 @@ fn write_with_backup(
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(io)?;
     }
-    fs::write(path, new_text).map_err(io)
+    replace_atomically(path, new_text).map_err(io)
 }
 
 fn kiro_path(home: &Path) -> PathBuf {
@@ -302,5 +344,18 @@ pub fn check(agent: Agent, exe: &Path, home: &Path) -> AgentStatus {
         Agent::Kiro => check_json(&kiro_path(home), exe),
         Agent::ClaudeCode => check_json(&claude_path(home), exe),
         Agent::Codex => check_toml(&codex_path(home), exe),
+    }
+}
+
+/// Aviso que `setup` imprime tras configurar `agent`.
+pub fn restart_note(agent: Agent) -> String {
+    let restart = "Reinicia el agente para que cargue el servidor memory-tool.";
+    match agent {
+        Agent::ClaudeCode => format!(
+            "{restart}\nClaude Code reescribe ~/.claude.json mientras está abierto: si la entrada \
+             desaparece, cierra Claude Code, vuelve a ejecutar \"memory-tool setup claude-code\" \
+             y confírmalo con \"memory-tool doctor\"."
+        ),
+        Agent::Codex | Agent::Kiro => restart.to_string(),
     }
 }

@@ -7,8 +7,8 @@ use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
 use crate::domain::error::MemoryError;
-use crate::infrastructure::agents::{configure, Agent, SetupOutcome};
-use crate::infrastructure::doctor::run_checks;
+use crate::infrastructure::agents::{configure, restart_note, Agent, SetupOutcome};
+use crate::infrastructure::doctor::{passed, run_checks, Level};
 use crate::infrastructure::models::{
     download_models, FastEmbedder, FastReranker, EMBEDDING_DIMENSION, EMBEDDING_MODEL_ID,
 };
@@ -39,7 +39,8 @@ enum Command {
         #[arg(value_enum)]
         agent: Agent,
     },
-    /// Check the installation (read-only unless --download is given)
+    /// Check the installation (creates the data folder and database if missing;
+    /// downloads models only with --download)
     Doctor {
         /// Download the models if they are missing
         #[arg(long)]
@@ -123,13 +124,9 @@ fn run_setup(agent: Agent) -> Result<(), MemoryError> {
     eprintln!("Descargando modelos en {} ...", models_dir(&dir).display());
     download_models(&models_dir(&dir))?;
     let exe = std::env::current_exe().map_err(io_err)?;
-    match configure(agent, &exe, &home_dir()?)? {
-        SetupOutcome::Configured(detail) => println!("Configurado: {detail}"),
-        SetupOutcome::ManualCommand(command) => {
-            println!("No se pudo configurar automáticamente. Ejecuta a mano:\n{command}")
-        }
-    }
-    println!("Reinicia el agente para que cargue memory-tool.");
+    let SetupOutcome::Configured(detail) = configure(agent, &exe, &home_dir()?)?;
+    println!("Configurado: {detail}");
+    println!("{}", restart_note(agent));
     Ok(())
 }
 
@@ -143,13 +140,17 @@ fn run_doctor(download: bool) -> Result<(), MemoryError> {
     let checks = run_checks(&dir, &exe, &home_dir()?, &cwd);
     let mut stdout = std::io::stdout().lock();
     for check in &checks {
-        let status = if check.ok { "OK" } else { "FALLA" };
+        let status = match check.level {
+            Level::Ok => "OK",
+            Level::Warn => "AVISO",
+            Level::Fail => "FALLA",
+        };
         writeln!(stdout, "[{status}] {}: {}", check.name, check.detail).map_err(io_err)?;
-        if let (false, Some(fix)) = (check.ok, &check.fix) {
+        if let (Level::Warn | Level::Fail, Some(fix)) = (check.level, &check.fix) {
             writeln!(stdout, "       arreglo: {fix}").map_err(io_err)?;
         }
     }
-    if checks.iter().all(|c| c.ok) {
+    if passed(&checks) {
         Ok(())
     } else {
         Err(MemoryError::Config("doctor encontró problemas".into()))

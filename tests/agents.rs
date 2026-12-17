@@ -1,7 +1,7 @@
 use memory_tool::domain::error::MemoryError;
 use memory_tool::infrastructure::agents::{
     check, configure, configure_with, find_on_path, merge_claude_config, merge_codex_config,
-    merge_kiro_config, Agent, AgentStatus, SetupOutcome,
+    merge_kiro_config, restart_note, Agent, AgentStatus, SetupOutcome,
 };
 use std::path::Path;
 
@@ -429,4 +429,91 @@ mod shims {
         assert_eq!(argv(&bin)?.len(), 1);
         Ok(())
     }
+}
+
+/// `setup` replaces the file with a rename: a hard link to the old file keeps
+/// the old content, which proves the original was never truncated in place.
+#[test]
+fn configure_replaces_file_atomically_without_temp_leftovers() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let empty = tempfile::tempdir()?;
+    let config = home.path().join(".claude.json");
+    let original = r#"{"projects":{"a":1}}"#;
+    std::fs::write(&config, original)?;
+    let alias = home.path().join("alias.json");
+    std::fs::hard_link(&config, &alias)?;
+    let temp = home.path().join(".claude.json.memory-tool.tmp");
+    std::fs::write(&temp, "stale")?;
+
+    configure_with(
+        Agent::ClaudeCode,
+        Path::new("/bin/mt"),
+        home.path(),
+        empty.path().as_os_str(),
+    )?;
+
+    assert_eq!(
+        std::fs::read_to_string(&alias)?,
+        original,
+        "original truncated in place"
+    );
+    assert!(!temp.exists(), "temp file left behind");
+    let v = kiro_json(&std::fs::read_to_string(&config)?)?;
+    assert_eq!(v["projects"]["a"], 1);
+    assert_eq!(v["mcpServers"]["memory-tool"]["command"], "/bin/mt");
+    assert_eq!(
+        std::fs::read_to_string(home.path().join(".claude.json.bak"))?,
+        original
+    );
+    Ok(())
+}
+
+#[test]
+fn configure_new_file_leaves_no_temp() -> TestResult {
+    let home = tempfile::tempdir()?;
+    configure(Agent::Kiro, Path::new("/bin/mt"), home.path())?;
+    let settings = home.path().join(".kiro").join("settings");
+    let names: Vec<String> = std::fs::read_dir(&settings)?
+        .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(names, ["mcp.json"]);
+    Ok(())
+}
+
+#[test]
+fn restart_note_mentions_restart_and_claude_specifics() {
+    for agent in [Agent::ClaudeCode, Agent::Codex, Agent::Kiro] {
+        assert!(restart_note(agent).contains("Reinicia"), "{agent:?}");
+    }
+    let claude = restart_note(Agent::ClaudeCode);
+    assert!(claude.contains("cierra Claude Code"), "{claude}");
+    assert!(claude.contains("memory-tool doctor"), "{claude}");
+    assert!(!restart_note(Agent::Kiro).contains("Claude Code"));
+}
+
+#[cfg(windows)]
+#[test]
+fn failed_rename_cleans_temp_and_keeps_original() -> TestResult {
+    use std::os::windows::fs::OpenOptionsExt;
+    let home = tempfile::tempdir()?;
+    let empty = tempfile::tempdir()?;
+    let config = home.path().join(".claude.json");
+    std::fs::write(&config, "{}")?;
+    // Open without FILE_SHARE_DELETE but with FILE_SHARE_READ: setup can read
+    // the file, but replacing it fails.
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1)
+        .open(&config)?;
+    let r = configure_with(
+        Agent::ClaudeCode,
+        Path::new("/bin/mt"),
+        home.path(),
+        empty.path().as_os_str(),
+    );
+    drop(lock);
+    assert!(matches!(r, Err(MemoryError::Config(_))), "{r:?}");
+    assert!(!home.path().join(".claude.json.memory-tool.tmp").exists());
+    assert_eq!(std::fs::read_to_string(&config)?, "{}");
+    Ok(())
 }

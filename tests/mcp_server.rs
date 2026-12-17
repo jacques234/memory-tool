@@ -268,3 +268,47 @@ fn test_run_stdio_writes_one_line_per_response() -> Result<(), TestError> {
     assert_eq!(serde_json::from_str::<Value>(lines[1])?["id"], 2);
     Ok(())
 }
+
+#[test]
+fn test_run_stdio_survives_invalid_utf8_line() -> Result<(), TestError> {
+    let (_dir, server) = server()?;
+    let mut input: Vec<u8> =
+        b"{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"ping\", \"x\": \"\xff\xfe\"}\n".to_vec();
+    input.extend_from_slice(
+        format!(
+            "{}\r\n",
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        )
+        .as_bytes(),
+    );
+    let mut output = Vec::new();
+    run_stdio(server, input.as_slice(), &mut output)?;
+    let output = String::from_utf8(output)?;
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(lines.len(), 2, "{output}");
+    let parse: Value = serde_json::from_str(lines[0])?;
+    assert_eq!(parse["error"]["code"], -32700);
+    assert!(parse["id"].is_null());
+    let list: Value = serde_json::from_str(lines[1])?;
+    assert_eq!(list["id"], 2);
+    assert_eq!(list["result"]["tools"].as_array().map(Vec::len), Some(3));
+    Ok(())
+}
+
+#[test]
+fn test_delete_schema_only_takes_id() -> Result<(), TestError> {
+    let (_dir, mut server) = server()?;
+    let response = call(
+        &mut server,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )?;
+    let delete = &response["result"]["tools"][2];
+    assert_eq!(delete["name"], "memory_delete");
+    let properties: Vec<&String> = delete["inputSchema"]["properties"]
+        .as_object()
+        .ok_or("properties must be an object")?
+        .keys()
+        .collect();
+    assert_eq!(properties, ["id"]);
+    Ok(())
+}

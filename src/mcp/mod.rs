@@ -108,23 +108,37 @@ impl McpServer {
 
 /// Reads newline-delimited JSON-RPC messages from `input` and writes responses to `output`
 /// until `input` is closed. `output` carries nothing but protocol messages.
+/// A line that is not valid UTF-8 gets a parse error; the server keeps running.
 pub fn run_stdio(
     mut server: McpServer,
-    input: impl BufRead,
+    mut input: impl BufRead,
     mut output: impl Write,
 ) -> std::io::Result<()> {
-    for line in input.lines() {
-        let line = line?;
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        if input.read_until(b'\n', &mut buffer)? == 0 {
+            return Ok(());
+        }
+        let line = String::from_utf8_lossy(&buffer);
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(response) = server.handle_message(&line) {
+        let response = if std::str::from_utf8(&buffer).is_err() {
+            Some(error_response(
+                Value::Null,
+                PARSE_ERROR,
+                "parse error: the message is not valid UTF-8",
+            ))
+        } else {
+            server.handle_message(line.trim_end_matches(['\n', '\r']))
+        };
+        if let Some(response) = response {
             output.write_all(response.as_bytes())?;
             output.write_all(b"\n")?;
             output.flush()?;
         }
     }
-    Ok(())
 }
 
 fn initialize(params: &Value) -> Value {

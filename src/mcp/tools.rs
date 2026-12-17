@@ -100,11 +100,6 @@ pub fn definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "project_id": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": PROJECT_ID_DESCRIPTION
-                    },
                     "id": {
                         "type": "string",
                         "minLength": 1,
