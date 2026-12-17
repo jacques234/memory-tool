@@ -8,7 +8,8 @@ use memory_tool::domain::error::MemoryError;
 use memory_tool::domain::ports::{Embedder, Reranker};
 use memory_tool::infrastructure::models::{
     download_models, models_present, FastEmbedder, FastReranker, EMBEDDING_DIMENSION,
-    EMBEDDING_MODEL_ID, RERANKER_MODEL_FILE, RERANKER_MODEL_ID,
+    EMBEDDING_MODEL_ID, EMBEDDING_ONNX_FILE, EMBEDDING_ONNX_REPO, EMBEDDING_TOKENIZER_REPO,
+    RERANKER_MODEL_FILE, RERANKER_MODEL_ID,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -66,15 +67,27 @@ fn reranker_uses_the_int8_file() {
 }
 
 #[test]
+fn embedder_uses_the_int8_file() {
+    assert_eq!(EMBEDDING_TOKENIZER_REPO, "intfloat/multilingual-e5-small");
+    assert_eq!(EMBEDDING_ONNX_REPO, "Xenova/multilingual-e5-small");
+    assert_eq!(EMBEDDING_ONNX_FILE, "onnx/model_quantized.onnx");
+    // The stored id names the quantized variant, so a database built with
+    // the fp32 model is rejected instead of mixing vectors.
+    assert_eq!(EMBEDDING_MODEL_ID, "Xenova/multilingual-e5-small@int8");
+}
+
+#[test]
 fn presence_requires_every_loaded_file() -> TestResult {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let mut embedding_files = vec!["onnx/model.onnx"];
-    embedding_files.extend(TOKENIZER_FILES);
     let mut reranker_files = vec![RERANKER_MODEL_FILE];
     reranker_files.extend(TOKENIZER_FILES);
-    fake_model(root, EMBEDDING_MODEL_ID, &embedding_files)?;
+    fake_model(root, EMBEDDING_TOKENIZER_REPO, &TOKENIZER_FILES)?;
     fake_model(root, RERANKER_MODEL_ID, &reranker_files)?;
+    // The fp32 e5 file does not count: the binary loads the int8 one.
+    fake_model(root, EMBEDDING_TOKENIZER_REPO, &["onnx/model.onnx"])?;
+    assert!(!models_present(root));
+    fake_model(root, EMBEDDING_ONNX_REPO, &[EMBEDDING_ONNX_FILE])?;
     assert!(models_present(root));
 
     // A missing tokenizer file of the reranker means "not present".
@@ -90,8 +103,31 @@ fn presence_requires_every_loaded_file() -> TestResult {
 
     // The embedder's tokenizer files are required too.
     fake_model(root, RERANKER_MODEL_ID, &[RERANKER_MODEL_FILE])?;
-    std::fs::remove_file(snapshot(root, EMBEDDING_MODEL_ID).join("tokenizer.json"))?;
+    std::fs::remove_file(snapshot(root, EMBEDDING_TOKENIZER_REPO).join("tokenizer.json"))?;
     assert!(!models_present(root));
+    Ok(())
+}
+
+/// Dynamic int8 quantization scales activations per run, so a passage must be
+/// embedded on its own: its vector may not depend on the other chunks.
+#[test]
+#[ignore]
+fn passage_embedding_does_not_depend_on_batch() -> TestResult {
+    let embedder = FastEmbedder::new(shared_models_dir()?, false);
+    let alone = embedder.embed_passages(&["la cola de pagos usa SQS".to_string()])?;
+    let batch = embedder.embed_passages(&[
+        "la cola de pagos usa SQS".to_string(),
+        "Reporte Post-Mortem del incidente de pasarela de cobros ocurrido durante el cierre \
+         mensual de facturación en los servidores principales con reintentos acumulados."
+            .to_string(),
+    ])?;
+    assert_eq!(batch.len(), 2);
+    let diff = alone[0]
+        .iter()
+        .zip(&batch[0])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(diff < 1e-6, "diferencia máxima {diff}");
     Ok(())
 }
 
@@ -102,13 +138,22 @@ fn downloads_and_reports_present() -> TestResult {
     assert!(!models_present(dir.path()));
     download_models(dir.path())?;
     assert!(models_present(dir.path()));
-    // Only the int8 reranker is fetched, never the 1.1 GB fp32 file.
-    let reranker_onnx =
-        std::fs::read_dir(snapshot_dir(dir.path(), RERANKER_MODEL_ID)?.join("onnx"))?
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-    assert_eq!(reranker_onnx, vec!["model_quantized.onnx".to_string()]);
+    // Only the int8 files are fetched, never the fp32 ones.
+    let onnx_files = |repo: &str| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        Ok(
+            std::fs::read_dir(snapshot_dir(dir.path(), repo)?.join("onnx"))?
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect(),
+        )
+    };
+    assert_eq!(onnx_files(RERANKER_MODEL_ID)?, vec!["model_quantized.onnx"]);
+    assert_eq!(
+        onnx_files(EMBEDDING_ONNX_REPO)?,
+        vec!["model_quantized.onnx"]
+    );
+    let tokenizer_repo = snapshot_dir(dir.path(), EMBEDDING_TOKENIZER_REPO)?;
+    assert!(!tokenizer_repo.join("onnx").exists());
     Ok(())
 }
 
@@ -163,6 +208,29 @@ fn reranker_prefers_answer() -> TestResult {
     assert_eq!(scores.len(), 2);
     assert!(scores.iter().all(|s| (0.0..=1.0).contains(s)));
     assert!(scores[0] > scores[1], "{scores:?}");
+    Ok(())
+}
+
+/// The int8 reranker is dynamically quantized too: a document's score may not
+/// depend on the other candidates it is scored with.
+#[test]
+#[ignore]
+fn rerank_score_does_not_depend_on_batch() -> TestResult {
+    let reranker = FastReranker::new(shared_models_dir()?, false);
+    let query = "¿límite del webhook de Stripe?";
+    let answer = "rate-limit del webhook de Stripe: 85 peticiones por segundo".to_string();
+    let alone = reranker.rerank(query, std::slice::from_ref(&answer))?;
+    let batch = reranker.rerank(
+        query,
+        &[
+            answer,
+            "Reporte Post-Mortem del incidente de pasarela de cobros ocurrido durante el cierre \
+             mensual de facturación en los servidores principales con reintentos acumulados."
+                .to_string(),
+        ],
+    )?;
+    let diff = (alone[0] - batch[0]).abs();
+    assert!(diff < 1e-6, "diferencia {diff}");
     Ok(())
 }
 

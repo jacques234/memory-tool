@@ -34,6 +34,23 @@ fn reopen_with_other_model_fails() -> Result<(), TestError> {
 }
 
 #[test]
+fn fp32_e5_database_is_rejected() -> Result<(), TestError> {
+    use memory_tool::infrastructure::models::{EMBEDDING_DIMENSION, EMBEDDING_MODEL_ID};
+    let (dir, store) = temp_store("intfloat/multilingual-e5-small", EMBEDDING_DIMENSION)?;
+    drop(store);
+    let path = dir.path().join("nested").join("memory.db");
+    let err = Store::open(&path, EMBEDDING_MODEL_ID, EMBEDDING_DIMENSION).err();
+    assert_eq!(
+        err,
+        Some(MemoryError::ModelMismatch {
+            stored: "intfloat/multilingual-e5-small".into(),
+            expected: EMBEDDING_MODEL_ID.into()
+        })
+    );
+    Ok(())
+}
+
+#[test]
 fn insert_is_atomic() -> Result<(), TestError> {
     let (_d, mut store) = temp_store("test-hash", 4)?;
     let m = memory("A", "hola", json!({}));

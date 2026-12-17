@@ -1,15 +1,16 @@
-//! Real models on fastembed: embedder and cross-encoder reranker, loaded lazily.
-//!
-//! The embedder comes from fastembed's built-in list. The reranker is the int8
-//! file of jina-reranker-v2 (the fp32 one alone is 1.1 GB), fetched with
-//! hf-hub into the same cache layout and loaded as a user-defined model.
+//! Real models, loaded lazily through fastembed's user-defined APIs:
+//! multilingual-e5-small (int8) for embeddings and jina-reranker-v2 (int8)
+//! as cross-encoder. The fp32 files (470 MB + 1.1 GB) blew the ~1 GB memory
+//! and download budget. Files are fetched with hf-hub into the usual cache
+//! layout (`models--<org>--<name>/snapshots/<rev>`).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use fastembed::{
-    EmbeddingModel, OnnxSource, RerankInitOptionsUserDefined, TextEmbedding, TextInitOptions,
-    TextRerank, TokenizerFiles, UserDefinedRerankingModel,
+    InitOptionsUserDefined, OnnxSource, Pooling, QuantizationMode, RerankInitOptionsUserDefined,
+    TextEmbedding, TextRerank, TokenizerFiles, UserDefinedEmbeddingModel,
+    UserDefinedRerankingModel,
 };
 use hf_hub::api::sync::{Api, ApiBuilder};
 use hf_hub::Cache;
@@ -17,8 +18,16 @@ use hf_hub::Cache;
 use crate::domain::error::MemoryError;
 use crate::domain::ports::{Embedder, Reranker};
 
-pub const EMBEDDING_MODEL_ID: &str = "intfloat/multilingual-e5-small";
+/// Id stored in the database: names the quantized variant so that vectors of
+/// other variants are never mixed with these.
+pub const EMBEDDING_MODEL_ID: &str = "Xenova/multilingual-e5-small@int8";
 pub const EMBEDDING_DIMENSION: usize = 384;
+/// Original repo of the embedder: tokenizer and config files.
+pub const EMBEDDING_TOKENIZER_REPO: &str = "intfloat/multilingual-e5-small";
+/// transformers.js conversion with a dynamic int8 export (per-channel,
+/// reduce_range, ~118 MB) of the same weights.
+pub const EMBEDDING_ONNX_REPO: &str = "Xenova/multilingual-e5-small";
+pub const EMBEDDING_ONNX_FILE: &str = "onnx/model_quantized.onnx";
 pub const RERANKER_MODEL_ID: &str = "jinaai/jina-reranker-v2-base-multilingual";
 /// int8 quantization of the reranker (~280 MB).
 pub const RERANKER_MODEL_FILE: &str = "onnx/model_quantized.onnx";
@@ -34,8 +43,45 @@ const TOKENIZER_FILES: [&str; 4] = [
 const PASSAGE_PREFIX: &str = "passage: ";
 const QUERY_PREFIX: &str = "query: ";
 
-fn embedding_model() -> EmbeddingModel {
-    EmbeddingModel::MultilingualE5Small
+/// A file of a Hugging Face model repo.
+#[derive(Clone, Copy)]
+struct HubFile {
+    repo: &'static str,
+    file: &'static str,
+}
+
+/// The ONNX file of `onnx_repo`, then the tokenizer files of `tokenizer_repo`.
+fn model_files(
+    onnx_repo: &'static str,
+    onnx_file: &'static str,
+    tokenizer_repo: &'static str,
+) -> [HubFile; 5] {
+    let tokenizer = |file| HubFile {
+        repo: tokenizer_repo,
+        file,
+    };
+    [
+        HubFile {
+            repo: onnx_repo,
+            file: onnx_file,
+        },
+        tokenizer(TOKENIZER_FILES[0]),
+        tokenizer(TOKENIZER_FILES[1]),
+        tokenizer(TOKENIZER_FILES[2]),
+        tokenizer(TOKENIZER_FILES[3]),
+    ]
+}
+
+fn embedding_files() -> [HubFile; 5] {
+    model_files(
+        EMBEDDING_ONNX_REPO,
+        EMBEDDING_ONNX_FILE,
+        EMBEDDING_TOKENIZER_REPO,
+    )
+}
+
+fn reranker_files() -> [HubFile; 5] {
+    model_files(RERANKER_MODEL_ID, RERANKER_MODEL_FILE, RERANKER_MODEL_ID)
 }
 
 fn model_err(e: impl std::fmt::Display) -> MemoryError {
@@ -48,49 +94,26 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, MemoryError> {
         .map_err(|_| MemoryError::Model("el modelo quedó en un estado inconsistente".into()))
 }
 
-/// Root of the hf-hub cache. fastembed lets `HF_HOME` override the cache dir,
-/// so presence checks and reranker downloads must resolve the same way.
+/// Root of the hf-hub cache: `HF_HOME` overrides the models dir, as in fastembed.
 fn cache_root(models_dir: &Path) -> PathBuf {
     std::env::var("HF_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| models_dir.to_path_buf())
 }
 
-/// Every file fastembed loads for the embedder, or `None` if unknown.
-fn embedding_files() -> Option<Vec<String>> {
-    let model = embedding_model();
-    let info = TextEmbedding::get_model_info(&model).ok()?;
-    let mut files = vec![info.model_file.clone()];
-    files.extend(info.additional_files.iter().cloned());
-    files.extend(TOKENIZER_FILES.iter().map(|f| f.to_string()));
-    Some(files)
-}
-
-/// Every file the reranker loads: the int8 model, then the tokenizer files.
-fn reranker_files() -> Vec<&'static str> {
-    let mut files = vec![RERANKER_MODEL_FILE];
-    files.extend(TOKENIZER_FILES);
-    files
-}
-
-/// Path of `file` in the cache entry of `model_id`, if already on disk.
-fn cached_file(models_dir: &Path, model_id: &str, file: &str) -> Option<PathBuf> {
+/// Path of `file` in the local cache, if already on disk.
+fn cached_file(models_dir: &Path, file: HubFile) -> Option<PathBuf> {
     Cache::new(cache_root(models_dir))
-        .model(model_id.to_string())
-        .get(file)
+        .model(file.repo.to_string())
+        .get(file.file)
 }
 
 /// Whether every file both models load is already on disk. Never downloads.
 pub fn models_present(models_dir: &Path) -> bool {
-    let Some(embedding) = embedding_files() else {
-        return false;
-    };
-    embedding
-        .iter()
-        .all(|f| cached_file(models_dir, EMBEDDING_MODEL_ID, f).is_some())
-        && reranker_files()
-            .iter()
-            .all(|f| cached_file(models_dir, RERANKER_MODEL_ID, f).is_some())
+    embedding_files()
+        .into_iter()
+        .chain(reranker_files())
+        .all(|f| cached_file(models_dir, f).is_some())
 }
 
 /// hf-hub client on the models cache, honoring `HF_ENDPOINT` and `HF_TOKEN`
@@ -115,50 +138,57 @@ fn hub_api(models_dir: &Path, progress: bool) -> Result<Api, MemoryError> {
         .map_err(model_err)
 }
 
-/// Local paths of the reranker files, in `reranker_files()` order. Downloads
-/// the missing ones only when `allow_download`.
-fn reranker_paths(models_dir: &Path, allow_download: bool) -> Result<Vec<PathBuf>, MemoryError> {
-    if allow_download {
-        let repo = hub_api(models_dir, true)?.model(RERANKER_MODEL_ID.to_string());
-        reranker_files()
-            .into_iter()
-            .map(|f| repo.get(f).map_err(model_err))
-            .collect()
+/// Local paths of `files`, in order. Downloads the missing ones only when
+/// `allow_download`; otherwise a missing file is `ModelsMissing`.
+fn local_paths(
+    models_dir: &Path,
+    files: [HubFile; 5],
+    allow_download: bool,
+) -> Result<[PathBuf; 5], MemoryError> {
+    let api = if allow_download {
+        Some(hub_api(models_dir, true)?)
     } else {
-        reranker_files()
-            .into_iter()
-            .map(|f| {
-                cached_file(models_dir, RERANKER_MODEL_ID, f).ok_or(MemoryError::ModelsMissing)
-            })
-            .collect()
-    }
+        None
+    };
+    let locate = |f: HubFile| match &api {
+        Some(api) => api.model(f.repo.to_string()).get(f.file).map_err(model_err),
+        None => cached_file(models_dir, f).ok_or(MemoryError::ModelsMissing),
+    };
+    let [a, b, c, d, e] = files;
+    Ok([locate(a)?, locate(b)?, locate(c)?, locate(d)?, locate(e)?])
 }
 
-fn load_embedder(models_dir: &Path, progress: bool) -> Result<TextEmbedding, MemoryError> {
-    TextEmbedding::try_new(
-        TextInitOptions::new(embedding_model())
-            .with_cache_dir(models_dir.to_path_buf())
-            .with_show_download_progress(progress),
+/// Reads the tokenizer files (paths in `TOKENIZER_FILES` order).
+fn tokenizer_files(paths: &[PathBuf; 4]) -> Result<TokenizerFiles, MemoryError> {
+    let read = |path: &PathBuf| std::fs::read(path).map_err(model_err);
+    Ok(TokenizerFiles {
+        tokenizer_file: read(&paths[0])?,
+        config_file: read(&paths[1])?,
+        special_tokens_map_file: read(&paths[2])?,
+        tokenizer_config_file: read(&paths[3])?,
+    })
+}
+
+fn load_embedder(models_dir: &Path, allow_download: bool) -> Result<TextEmbedding, MemoryError> {
+    let [model, tok, config, special, tok_config] =
+        local_paths(models_dir, embedding_files(), allow_download)?;
+    let onnx = std::fs::read(&model).map_err(model_err)?;
+    let tokenizer = tokenizer_files(&[tok, config, special, tok_config])?;
+    TextEmbedding::try_new_from_user_defined(
+        UserDefinedEmbeddingModel::new(onnx, tokenizer)
+            .with_pooling(Pooling::Mean)
+            .with_quantization(QuantizationMode::Dynamic),
+        InitOptionsUserDefined::new(),
     )
     .map_err(model_err)
 }
 
 fn load_reranker(models_dir: &Path, allow_download: bool) -> Result<TextRerank, MemoryError> {
-    let paths = reranker_paths(models_dir, allow_download)?;
-    let [model, tokenizer, config, special_tokens, tokenizer_config] = paths.as_slice() else {
-        return Err(MemoryError::Model(
-            "lista de archivos del re-ranker inesperada".into(),
-        ));
-    };
-    let read = |path: &PathBuf| std::fs::read(path).map_err(model_err);
-    let tokenizer_files = TokenizerFiles {
-        tokenizer_file: read(tokenizer)?,
-        config_file: read(config)?,
-        special_tokens_map_file: read(special_tokens)?,
-        tokenizer_config_file: read(tokenizer_config)?,
-    };
+    let [model, tok, config, special, tok_config] =
+        local_paths(models_dir, reranker_files(), allow_download)?;
+    let tokenizer = tokenizer_files(&[tok, config, special, tok_config])?;
     TextRerank::try_new_from_user_defined(
-        UserDefinedRerankingModel::new(OnnxSource::File(model.clone()), tokenizer_files),
+        UserDefinedRerankingModel::new(OnnxSource::File(model), tokenizer),
         RerankInitOptionsUserDefined::new(),
     )
     .map_err(model_err)
@@ -199,8 +229,17 @@ impl FastEmbedder {
         let Some(model) = guard.as_mut() else {
             return Err(MemoryError::ModelsMissing);
         };
-        let prefixed: Vec<String> = texts.iter().map(|t| format!("{prefix}{t}")).collect();
-        model.embed(&prefixed, None).map_err(model_err)
+        // Dynamic int8 quantization scales activations per run (padding
+        // included), so each text gets its own run: a vector never depends on
+        // which other texts were embedded with it.
+        let mut vectors = Vec::with_capacity(texts.len());
+        for text in texts {
+            let embedded = model
+                .embed(&[format!("{prefix}{text}")], None)
+                .map_err(model_err)?;
+            vectors.extend(embedded);
+        }
+        Ok(vectors)
     }
 }
 
@@ -263,9 +302,12 @@ impl Reranker for FastReranker {
         let Some(model) = guard.as_mut() else {
             return Err(MemoryError::ModelsMissing);
         };
-        // fastembed returns raw logits sorted by score; restore document order.
+        // One document per run: the int8 model quantizes activations per run
+        // (padding included), so batching would make a score depend on the
+        // other candidates. fastembed returns raw logits sorted by score;
+        // restore document order.
         let results = model
-            .rerank(query.to_string(), documents, false, None)
+            .rerank(query.to_string(), documents, false, Some(1))
             .map_err(model_err)?;
         let mut scores = vec![0.0; documents.len()];
         for r in results {
