@@ -241,17 +241,29 @@ fn codex_commands(text: &str) -> Result<Vec<String>, String> {
 
 // --- Bloque gestionado -----------------------------------------------------
 
-pub fn upsert_managed_block(existing: Option<&str>, body: &str) -> String {
+pub fn upsert_managed_block(existing: Option<&str>, body: &str) -> Result<String, MemoryError> {
     let block = format!("{BLOCK_START}\n{body}\n{BLOCK_END}\n");
     let Some(text) = existing.filter(|t| !t.is_empty()) else {
-        return block;
+        return Ok(block);
     };
-    if let Some(start) = text.find(BLOCK_START) {
-        if let Some(rel_end) = text[start..].find(BLOCK_END) {
-            let end = start + rel_end + BLOCK_END.len();
-            let after = text[end..].strip_prefix('\n').unwrap_or(&text[end..]);
-            return format!("{}{block}{after}", &text[..start]);
+    let starts = text.matches(BLOCK_START).count();
+    let ends = text.matches(BLOCK_END).count();
+    if starts != ends || starts > 1 {
+        return Err(cfg_err(
+            "los marcadores de memory-tool están incompletos o repetidos; arréglalo a mano \
+             (deja un solo par de marcadores o bórralos) y vuelve a ejecutar setup",
+        ));
+    }
+    if let (Some(start), Some(end)) = (text.find(BLOCK_START), text.find(BLOCK_END)) {
+        if end < start {
+            return Err(cfg_err(
+                "los marcadores de memory-tool están en orden inverso; arréglalo a mano \
+                 y vuelve a ejecutar setup",
+            ));
         }
+        let end = end + BLOCK_END.len();
+        let after = text[end..].strip_prefix('\n').unwrap_or(&text[end..]);
+        return Ok(format!("{}{block}{after}", &text[..start]));
     }
     let mut out = text.to_string();
     if !out.ends_with('\n') {
@@ -259,7 +271,7 @@ pub fn upsert_managed_block(existing: Option<&str>, body: &str) -> String {
     }
     out.push('\n');
     out.push_str(&block);
-    out
+    Ok(out)
 }
 
 // --- Rutas -----------------------------------------------------------------
@@ -340,7 +352,7 @@ pub fn install_instructions(agent: Agent, home: &Path) -> Result<InstructionOutc
             path.display()
         )));
     }
-    let merged = upsert_managed_block(existing.as_deref(), INSTRUCTIONS.trim_end());
+    let merged = upsert_managed_block(existing.as_deref(), INSTRUCTIONS.trim_end())?;
     if existing.as_deref() == Some(merged.as_str()) {
         return Ok(InstructionOutcome::Unchanged(format!(
             "instrucciones ya presentes en {}",

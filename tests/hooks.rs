@@ -159,22 +159,23 @@ fn invalid_files_are_refused_untouched() -> TestResult {
 }
 
 #[test]
-fn managed_block_insert_replace_and_keep_user_text() {
-    let fresh = upsert_managed_block(None, "uno");
+fn managed_block_insert_replace_and_keep_user_text() -> TestResult {
+    let fresh = upsert_managed_block(None, "uno")?;
     assert_eq!(fresh, format!("{BLOCK_START}\nuno\n{BLOCK_END}\n"));
 
-    let with_user = upsert_managed_block(Some("mis notas"), "uno");
+    let with_user = upsert_managed_block(Some("mis notas"), "uno")?;
     assert_eq!(
         with_user,
         format!("mis notas\n\n{BLOCK_START}\nuno\n{BLOCK_END}\n")
     );
 
-    let replaced = upsert_managed_block(Some(&format!("antes\n\n{with_user}despues\n")), "dos");
+    let replaced = upsert_managed_block(Some(&format!("antes\n\n{with_user}despues\n")), "dos")?;
     assert!(replaced.starts_with("antes\n\n"));
     assert!(replaced.contains(&format!("{BLOCK_START}\ndos\n{BLOCK_END}\n")));
     assert!(!replaced.contains("uno"));
     assert!(replaced.ends_with("despues\n"));
-    assert_eq!(upsert_managed_block(Some(&replaced), "dos"), replaced);
+    assert_eq!(upsert_managed_block(Some(&replaced), "dos")?, replaced);
+    Ok(())
 }
 
 #[test]
@@ -270,5 +271,34 @@ fn install_writes_backup_once() -> TestResult {
     let elsewhere = check_session_hook(Agent::ClaudeCode, &exe, home.path(), &OsString::new());
     assert!(matches!(elsewhere, HookStatus::PointsElsewhere(_)));
     let _ = Path::new("");
+    Ok(())
+}
+
+#[test]
+fn malformed_markers_are_refused() {
+    let orphan = format!("A\n{BLOCK_START}\nmis notas\n");
+    assert!(upsert_managed_block(Some(&orphan), "x").is_err());
+    let end_only = format!("A\n{BLOCK_END}\n");
+    assert!(upsert_managed_block(Some(&end_only), "x").is_err());
+    let reversed = format!("{BLOCK_END}\nz\n{BLOCK_START}\n");
+    assert!(upsert_managed_block(Some(&reversed), "x").is_err());
+    let pair = format!("{BLOCK_START}\na\n{BLOCK_END}\n");
+    let twice = format!("{pair}\n{pair}");
+    assert!(upsert_managed_block(Some(&twice), "x").is_err());
+}
+
+#[test]
+fn orphan_marker_leaves_file_untouched_across_runs() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let claude = home.path().join(".claude");
+    fs::create_dir_all(&claude)?;
+    let md = claude.join("CLAUDE.md");
+    let original = format!("A\n{BLOCK_START}\nmis notas\n");
+    fs::write(&md, &original)?;
+    for _ in 0..2 {
+        assert!(install_instructions(Agent::ClaudeCode, home.path()).is_err());
+        assert_eq!(fs::read_to_string(&md)?, original);
+        assert!(!claude.join("CLAUDE.md.bak").exists());
+    }
     Ok(())
 }
