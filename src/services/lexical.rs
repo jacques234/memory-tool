@@ -19,6 +19,21 @@ pub fn clean_lexical_query(query: &str) -> String {
     }
 }
 
+/// Builds a safe FTS5 MATCH expression: every term quoted (inner quotes
+/// doubled) and joined with OR. `None` when no term has alphanumerics.
+pub fn fts_match_expression(cleaned_query: &str) -> Option<String> {
+    let terms: Vec<String> = cleaned_query
+        .split_whitespace()
+        .filter(|t| t.chars().any(|c| c.is_alphanumeric()))
+        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+        .collect();
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" OR "))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -39,5 +54,33 @@ mod tests {
     #[test]
     fn all_stopwords_falls_back_to_input() {
         assert_eq!(clean_lexical_query("¿Qué cómo?"), "¿Qué cómo?");
+    }
+
+    #[test]
+    fn fts_query_escapes_operators() {
+        let expr = fts_match_expression("foo\" OR * (bar:").unwrap_or_default();
+        assert_eq!(expr, "\"foo\"\"\" OR \"OR\" OR \"(bar:\"");
+        let mut in_quotes = false;
+        for c in expr.chars() {
+            if c == '"' {
+                in_quotes = !in_quotes;
+            } else if !in_quotes && matches!(c, '*' | '(' | ':') {
+                panic!("operator outside quotes: {expr}");
+            }
+        }
+    }
+
+    #[test]
+    fn fts_joins_terms_with_or() {
+        assert_eq!(
+            fts_match_expression("cola pagos"),
+            Some("\"cola\" OR \"pagos\"".to_string())
+        );
+    }
+
+    #[test]
+    fn fts_empty_or_symbols_is_none() {
+        assert_eq!(fts_match_expression(""), None);
+        assert_eq!(fts_match_expression("* ( ) :"), None);
     }
 }

@@ -56,7 +56,11 @@ pub fn split_into_chunks(content: &str) -> Vec<String> {
         merged.push(trimmed.to_string());
     }
 
-    if merged.len() >= 2 && merged.last().is_some_and(|l| char_len(l) < MIN_PARAGRAPH_CHARS) {
+    if merged.len() >= 2
+        && merged
+            .last()
+            .is_some_and(|l| char_len(l) < MIN_PARAGRAPH_CHARS)
+    {
         let last = merged.pop().unwrap_or_default();
         if let Some(prev) = merged.last_mut() {
             prev.push_str("\n\n");
