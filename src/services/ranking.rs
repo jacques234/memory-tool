@@ -11,11 +11,17 @@ pub struct SearchConfig {
     pub recency_half_life_days: f64,
 }
 
+/// Calibrated with `tests/benchmark.rs` (e5-small + jina-reranker-v2):
+/// - `min_cosine` only trims the vector candidate list; e5 cosines of unrelated
+///   text reach ~0.83, so the re-ranker is what rejects off-topic results.
+/// - `min_rerank_score`: relevant answers score >= 0.62, unrelated candidates
+///   <= 0.16; 0.30 leaves a clear margin on both sides.
+/// - Recency adds at most 0.05 on the re-rank scale: it only reorders near ties.
 impl Default for SearchConfig {
     fn default() -> Self {
         Self {
             min_cosine: 0.80,
-            min_rerank_score: 0.20,
+            min_rerank_score: 0.30,
             recency_weight_rerank: 0.05,
             recency_weight_rrf: 0.002,
             recency_half_life_days: 30.0,
@@ -50,9 +56,49 @@ pub fn recency_decay(age_days: f64, half_life_days: f64) -> f64 {
     0.5_f64.powf(age_days / half_life_days)
 }
 
+const NEGATION_MARKERS: &[&str] = &[
+    "descartamos",
+    "descartado",
+    "descartada",
+    "se descartó",
+    "rechazamos",
+    "rechazado",
+    "rechazada",
+    "se rechazó",
+    "no usaremos",
+    "no se usará",
+    "no se usarán",
+    "no usamos",
+];
+
+fn has_negation_marker(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    NEGATION_MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+/// A discarded or rejected decision that the query is not asking about.
+/// Embeddings and the re-ranker both score "we discarded X for the payments
+/// queue" as a strong answer to "what do we use for the payments queue?", so
+/// search drops these candidates unless the query itself mentions discarding.
+pub fn is_discarded_decision(query: &str, text: &str) -> bool {
+    !has_negation_marker(query) && has_negation_marker(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discarded_decision_detection() {
+        let discarded = "Propuesta descartada: descartamos usar Kafka. No se usarán.";
+        assert!(is_discarded_decision("¿Qué cola usamos?", discarded));
+        assert!(is_discarded_decision("cola", "SE DESCARTÓ RabbitMQ"));
+        assert!(!is_discarded_decision("¿Qué descartamos?", discarded));
+        assert!(!is_discarded_decision(
+            "¿Qué cola usamos?",
+            "Usamos SQS FIFO."
+        ));
+    }
 
     #[test]
     fn rrf_rewards_presence_in_both_lists() {

@@ -11,7 +11,7 @@ use crate::services::chunking::split_into_chunks;
 use crate::services::lexical::{clean_lexical_query, fts_match_expression};
 use crate::services::metadata::json_contains;
 pub use crate::services::ranking::SearchConfig;
-use crate::services::ranking::{recency_decay, rrf_fuse};
+use crate::services::ranking::{is_discarded_decision, recency_decay, rrf_fuse};
 
 pub const MAX_LIMIT: usize = 50;
 const CANDIDATES_PER_LIST: usize = 50;
@@ -168,6 +168,7 @@ impl MemoryService {
                 }
             }
         }
+        best.retain(|(c, _)| !is_discarded_decision(query, &c.text));
         best.truncate((limit * 3).max(10));
 
         let now = Utc::now();

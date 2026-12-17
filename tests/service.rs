@@ -203,6 +203,36 @@ fn recency_does_not_beat_relevance() -> Result<(), TestError> {
     Ok(())
 }
 
+fn discarded_case(with_reranker: bool) -> Result<(), TestError> {
+    // The re-ranker prefers the discarded proposal, as the real one does.
+    let reranker: Option<Box<dyn memory_tool::domain::ports::Reranker>> = if with_reranker {
+        let (r, _) = ScriptedReranker::new(&[("Kafka", 0.9), ("SQS", 0.6)]);
+        Some(Box::new(r))
+    } else {
+        None
+    };
+    let (_d, mut svc) = service(reranker)?;
+    let accepted = svc.store("p", "La cola de pagos usa SQS FIFO.", None)?;
+    let discarded = svc.store(
+        "p",
+        "Para la cola de pagos descartamos usar Kafka por su costo.",
+        None,
+    )?;
+    let hits = svc.search("p", "¿Qué usamos para la cola de pagos?", 5, None)?;
+    let ids: Vec<&str> = hits.iter().map(|h| h.memory.id.as_str()).collect();
+    assert_eq!(ids, vec![accepted.id.as_str()]);
+    // Asking about discarded options still finds them.
+    let hits = svc.search("p", "¿Qué descartamos para la cola de pagos?", 5, None)?;
+    assert!(hits.iter().any(|h| h.memory.id == discarded.id));
+    Ok(())
+}
+
+#[test]
+fn discarded_decision_is_filtered() -> Result<(), TestError> {
+    discarded_case(true)?;
+    discarded_case(false)
+}
+
 #[test]
 fn limit_is_honored_above_five() -> Result<(), TestError> {
     let (_d, mut svc) = service(None)?;
