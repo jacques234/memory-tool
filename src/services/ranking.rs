@@ -30,6 +30,9 @@ impl Default for SearchConfig {
             // Stored: Postgres->Redis 0.8938, SQS->Kafka 0.9024, deploy prod->staging 0.9044
             // Duplicate: Postgres 15->16 0.9821, webhook Stripe 0.9769, cargo test 0.9739
             // 0.94 deja ~0.034 de margen por ambos lados.
+            // Sonda de 78 pares sobre 13 memorias en el estilo real del usuario: ningun par >= 0.94;
+            // el maximo fue 0.9297 entre dos memorias `command` distintas con la misma plantilla,
+            // asi que el margen para `command` de misma plantilla es ~0.01: vigilar falsos positivos.
             duplicate_threshold: 0.94,
         }
     }

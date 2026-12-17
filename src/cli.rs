@@ -426,7 +426,7 @@ fn stdin_cwd() -> Option<PathBuf> {
         return None;
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let spawned = std::thread::Builder::new().spawn(move || {
         let mut buf = Vec::new();
         let mut stdin = std::io::stdin().lock();
         let mut chunk = [0_u8; 4096];
@@ -444,6 +444,7 @@ fn stdin_cwd() -> Option<PathBuf> {
         }
         let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
     });
+    spawned.ok()?;
     let input = rx.recv_timeout(Duration::from_millis(300)).ok()?;
     cwd_from_hook_input(&input)
 }
@@ -475,13 +476,19 @@ fn context_text(project: Option<&str>) -> Result<String, MemoryError> {
 
 /// Never fails and never blocks: errors go to stderr, stdout stays empty, exit code 0.
 fn run_context(project: Option<&str>) -> ! {
-    match context_text(project) {
-        Ok(text) => {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| context_text(project)));
+    match result {
+        Ok(Ok(text)) => {
             let mut out = std::io::stdout().lock();
             let _ = out.write_all(text.as_bytes());
             let _ = out.flush();
         }
-        Err(e) => eprintln!("memory-tool context: {e}"),
+        Ok(Err(e)) => {
+            let _ = writeln!(std::io::stderr(), "memory-tool context: {e}");
+        }
+        Err(_) => {
+            let _ = writeln!(std::io::stderr(), "memory-tool context: internal error");
+        }
     }
     let _ = std::io::stderr().flush();
     exit_now()

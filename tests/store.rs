@@ -353,3 +353,65 @@ fn kind_parse_lists_valid_values() {
         .is_some_and(|t| t.contains("project, decision, gotcha, command o preference")));
     assert_eq!(Kind::parse("gotcha").ok(), Some(Kind::Gotcha));
 }
+
+#[test]
+fn rows_written_by_v1_binary_are_readable() -> Result<(), TestError> {
+    let (dir, store) = temp_store("test-hash", 4)?;
+    let conn = rusqlite::Connection::open(dir.path().join("nested").join("memory.db"))?;
+    // Same column list an older binary uses: no kind, no updated_at (stays NULL).
+    conn.execute(
+        "INSERT INTO memories(id, project_id, content, metadata, created_at) VALUES ('old','A','viejo','{}','2026-01-01T00:00:00+00:00')",
+        [],
+    )?;
+    let blob: Vec<u8> = [0.5_f32; 4].iter().flat_map(|f| f.to_le_bytes()).collect();
+    conn.execute(
+        "INSERT INTO chunks(memory_id, project_id, ord, text, embedding) VALUES ('old','A',0,'viejo',?1)",
+        rusqlite::params![blob],
+    )?;
+    let m = store.get_memory("old")?.ok_or("missing")?;
+    assert_eq!(m.updated_at, m.created_at);
+    let listed = store.list_memories(&ListFilter {
+        project_id: Some("A".into()),
+        kind: None,
+        limit: None,
+    })?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].updated_at, listed[0].created_at);
+    let chunks = store.project_chunks("A")?;
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].updated_at, chunks[0].created_at);
+    Ok(())
+}
+
+#[test]
+fn migration_tolerates_malformed_metadata() -> Result<(), TestError> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("memory.db");
+    create_v1_db(&path)?;
+    let conn = rusqlite::Connection::open(&path)?;
+    conn.execute(
+        "INSERT INTO memories(id, project_id, content, metadata, created_at) VALUES ('bad','A','roto','not json','2026-02-01T00:00:00+00:00')",
+        [],
+    )?;
+    drop(conn);
+    let store = Store::open(&path, "test-hash", 4)?;
+    assert_eq!(
+        store.get_memory("bad")?.ok_or("missing")?.kind,
+        Kind::Project
+    );
+    Ok(())
+}
+
+#[test]
+fn open_existing_migrates_v1_database() -> Result<(), TestError> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("memory.db");
+    create_v1_db(&path)?;
+    let store = Store::open_existing(&path, Duration::from_millis(500))?.ok_or("none")?;
+    assert_eq!(store.schema_version()?, 2);
+    assert_eq!(
+        store.get_memory("m0")?.ok_or("missing")?.kind,
+        Kind::Decision
+    );
+    Ok(())
+}

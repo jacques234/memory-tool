@@ -226,6 +226,7 @@ fn context_never_fails() -> TestResult {
     let work = tempfile::tempdir()?;
     std::fs::create_dir_all(work.path().join(".git"))?;
     std::fs::write(db_path(home.path()), b"garbage garbage garbage garbage")?;
+    let started = std::time::Instant::now();
     let out = command(home.path())
         .arg("context")
         .current_dir(work.path())
@@ -234,5 +235,10 @@ fn context_never_fails() -> TestResult {
     assert!(out.status.success());
     assert!(out.stdout.is_empty());
     assert!(!out.stderr.is_empty());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "took {:?}",
+        started.elapsed()
+    );
     Ok(())
 }

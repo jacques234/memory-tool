@@ -47,7 +47,7 @@ ALTER TABLE memories ADD COLUMN kind TEXT NOT NULL DEFAULT 'project'
 ALTER TABLE memories ADD COLUMN updated_at TEXT;
 UPDATE memories SET updated_at = created_at;
 UPDATE memories SET kind = json_extract(metadata, '$.type')
-  WHERE json_extract(metadata, '$.type') IN ('project','decision','gotcha','command','preference');
+  WHERE CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.type') END IN ('project','decision','gotcha','command','preference');
 CREATE INDEX memories_project_kind_idx ON memories(project_id, kind, updated_at);
 ";
 
@@ -93,7 +93,7 @@ fn parse_json(s: &str) -> Value {
 }
 
 const CHUNK_SELECT: &str =
-    "SELECT c.id, c.memory_id, c.text, c.embedding, m.metadata, m.created_at, m.kind, m.updated_at \
+    "SELECT c.id, c.memory_id, c.text, c.embedding, m.metadata, m.created_at, m.kind, COALESCE(m.updated_at, m.created_at) \
      FROM chunks c JOIN memories m ON m.id = c.memory_id";
 
 fn kind_col(r: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Kind> {
@@ -104,7 +104,7 @@ fn kind_col(r: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Kind> {
 }
 
 const MEMORY_SELECT: &str =
-    "SELECT id, project_id, kind, content, metadata, created_at, updated_at FROM memories";
+    "SELECT id, project_id, kind, content, metadata, created_at, COALESCE(updated_at, created_at) FROM memories";
 
 fn memory_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
     let meta: String = r.get(4)?;
@@ -135,15 +135,19 @@ fn chunk_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChunkRow> {
 }
 
 /// Switching to WAL on a fresh file can fail with SQLITE_BUSY without honoring
-/// the busy handler when another process does the same; retry briefly.
-fn enable_wal(conn: &Connection) -> Result<(), MemoryError> {
-    let mut attempt = 0;
+/// the busy handler when another process does the same; retry briefly (only on busy/locked, up to the busy timeout).
+fn enable_wal(conn: &Connection, max_wait: Duration) -> Result<(), MemoryError> {
+    let started = std::time::Instant::now();
     loop {
         match conn.pragma_update(None, "journal_mode", "WAL") {
             Ok(()) => return Ok(()),
-            Err(_) if attempt < 100 => {
-                attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(50));
+            Err(rusqlite::Error::SqliteFailure(f, _))
+                if matches!(
+                    f.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) && started.elapsed() < max_wait =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => return Err(db(e)),
         }
@@ -158,7 +162,7 @@ fn placeholders(n: usize) -> String {
 fn connect(path: &Path, busy_timeout: Duration) -> Result<Connection, MemoryError> {
     let conn = Connection::open(path).map_err(db)?;
     conn.busy_timeout(busy_timeout).map_err(db)?;
-    enable_wal(&conn)?;
+    enable_wal(&conn, busy_timeout)?;
     conn.pragma_update(None, "foreign_keys", "ON").map_err(db)?;
     Ok(conn)
 }
@@ -486,7 +490,7 @@ impl Store {
             sql.push_str(" AND kind = ?");
             args.push(k.as_str().to_string().into());
         }
-        sql.push_str(" ORDER BY updated_at DESC, id");
+        sql.push_str(" ORDER BY COALESCE(updated_at, created_at) DESC, id");
         if let Some(limit) = filter.limit {
             sql.push_str(" LIMIT ?");
             args.push((limit as i64).into());

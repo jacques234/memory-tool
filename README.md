@@ -18,6 +18,8 @@ memory-tool setup claude-code    # o: codex, kiro
 
 `setup` descarga los modelos una sola vez (unos 432 MB) y después configura el agente. Al terminar, reinicia el agente para que cargue el servidor y compruébalo con `memory-tool doctor`.
 
+**Al actualizar desde una versión anterior:** antes de la primera ejecución de la versión nueva, cierra todas las sesiones de agentes (Claude Code, Codex, Kiro Crew) y copia `~/.memory-tool/memory.db` (y `memory.db-wal` / `memory.db-shm` si existen) como copia de seguridad. La base de datos se migra a un formato nuevo que las versiones anteriores no pueden leer correctamente.
+
 **Requisito en Windows:** el binario usa el runtime de Visual C++ 2015-2022 (x64). Si no lo tienes instalado:
 
 ```powershell
@@ -156,8 +158,8 @@ Cierra antes las sesiones de los agentes (en Windows el binario está bloqueado 
    - **Codex:** `codex mcp remove memory-tool`, o borra la tabla `[mcp_servers.memory-tool]` de `~/.codex/config.toml`.
    - **Kiro:** borra la clave `"memory-tool"` dentro de `"mcpServers"` en `~/.kiro/settings/mcp.json`.
 2. Quita el hook y las instrucciones de inicio de sesión:
-   - **Claude Code:** en `~/.claude/settings.json`, borra de `hooks.SessionStart` el grupo cuyo comando es `memory-tool context` (deja los demás). En `~/.claude/CLAUDE.md`, borra el bloque entre `<!-- memory-tool:start -->` y `<!-- memory-tool:end -->`, marcadores incluidos.
-   - **Codex:** en `~/.codex/config.toml`, borra el `[[hooks.SessionStart]]` cuyo comando es `memory-tool context`. En `~/.codex/AGENTS.md`, borra el bloque entre los mismos marcadores.
+   - **Claude Code:** en `~/.claude/settings.json`, borra de `hooks.SessionStart` el grupo cuyo comando es `memory-tool context` o la forma con ruta absoluta `"<ruta>/memory-tool.exe" context` (deja los demás). En `~/.claude/CLAUDE.md`, borra el bloque entre `<!-- memory-tool:start -->` y `<!-- memory-tool:end -->`, marcadores incluidos.
+   - **Codex:** en `~/.codex/config.toml`, borra el `[[hooks.SessionStart]]` cuyo comando es `memory-tool context` o la forma con ruta absoluta `"<ruta>/memory-tool.exe" context`. En `~/.codex/AGENTS.md`, borra el bloque entre los mismos marcadores.
    - **Kiro Crew:** borra el hook `AgentSpawn` en el panel de Crew (Agent Capabilities → Hooks) y, si quieres, `~/.kiro/steering/memory-tool.md` (`setup` solo lo crea si no existía).
 3. Borra el binario: `~/.cargo/bin/memory-tool` (`memory-tool.exe` en Windows), o `cargo uninstall memory-tool` si lo instalaste con `cargo`.
 4. Borra la carpeta de datos `~/.memory-tool` (o la de `MEMORY_TOOL_HOME`): contiene `memory.db` y los modelos.
