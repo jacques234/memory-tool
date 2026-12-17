@@ -1,8 +1,10 @@
-//! Command line: `mcp`, `setup`, `doctor`, `store` and `search`.
+//! Command line: `mcp`, `setup`, `doctor`, `store`, `search`, `list`, `export` and `import`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use chrono::Utc;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
@@ -14,11 +16,14 @@ use crate::infrastructure::models::{
     download_models, FastEmbedder, FastReranker, EMBEDDING_DIMENSION, EMBEDDING_MODEL_ID,
 };
 use crate::infrastructure::paths::{data_dir, db_path, models_dir};
-use crate::infrastructure::store::Store;
+use crate::infrastructure::store::{ListFilter, Store};
 use crate::mcp::{run_stdio, McpServer};
 use crate::services::memory_service::{MemoryService, NewMemory, SearchFilter, StoreOutcome};
 use crate::services::project::{resolve_project, PROJECT_ENV};
 use crate::services::ranking::SearchConfig;
+use crate::services::transfer::{
+    export, import, parse_export, ExportFile, EXPORT_FORMAT, EXPORT_VERSION,
+};
 
 #[derive(Parser)]
 #[command(
@@ -55,6 +60,12 @@ enum Command {
         /// Metadata as a JSON object
         #[arg(long)]
         metadata: Option<String>,
+        /// Memory type: project, decision, gotcha, command or preference
+        #[arg(long)]
+        kind: Option<String>,
+        /// Store even if a very similar memory exists
+        #[arg(long)]
+        force: bool,
     },
     /// Search memories
     Search {
@@ -63,7 +74,30 @@ enum Command {
         project: Option<String>,
         #[arg(long, default_value_t = 10)]
         limit: usize,
+        /// Only memories of this type
+        #[arg(long)]
+        kind: Option<String>,
     },
+    /// List memories (no models needed)
+    List {
+        #[arg(long, conflicts_with = "all")]
+        project: Option<String>,
+        /// All projects
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Export memories to a JSON file (no models needed)
+    Export {
+        file: PathBuf,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Import memories from a JSON file (needs the models; never downloads)
+    Import { file: PathBuf },
 }
 
 pub fn build_service(data_dir: &Path, allow_download: bool) -> Result<MemoryService, MemoryError> {
@@ -104,12 +138,29 @@ pub fn run() -> Result<(), MemoryError> {
             text,
             project,
             metadata,
-        } => run_store(&text, project.as_deref(), metadata.as_deref()),
+            kind,
+            force,
+        } => run_store(
+            &text,
+            project.as_deref(),
+            metadata.as_deref(),
+            kind.as_deref(),
+            force,
+        ),
         Command::Search {
             query,
             project,
             limit,
-        } => run_search(&query, project.as_deref(), limit),
+            kind,
+        } => run_search(&query, project.as_deref(), limit, kind.as_deref()),
+        Command::List {
+            project,
+            all,
+            kind,
+            limit,
+        } => run_list(project.as_deref(), all, kind.as_deref(), limit),
+        Command::Export { file, project } => run_export(&file, project.as_deref()),
+        Command::Import { file } => run_import(&file),
     }
 }
 
@@ -158,7 +209,18 @@ fn run_doctor(download: bool) -> Result<(), MemoryError> {
     }
 }
 
-fn run_store(text: &str, project: Option<&str>, metadata: Option<&str>) -> Result<(), MemoryError> {
+fn parse_kind(kind: Option<&str>) -> Result<Option<Kind>, MemoryError> {
+    kind.map(Kind::parse).transpose()
+}
+
+fn run_store(
+    text: &str,
+    project: Option<&str>,
+    metadata: Option<&str>,
+    kind: Option<&str>,
+    force: bool,
+) -> Result<(), MemoryError> {
+    let kind = parse_kind(kind)?.unwrap_or_default();
     let metadata = metadata
         .map(|raw| {
             serde_json::from_str::<Value>(raw)
@@ -171,29 +233,134 @@ fn run_store(text: &str, project: Option<&str>, metadata: Option<&str>) -> Resul
     let outcome = service.store(NewMemory {
         project_id: &project,
         content: text,
-        kind: Kind::Project,
+        kind,
         metadata,
-        force: false,
+        force,
     })?;
     match outcome {
         StoreOutcome::Stored(memory) => print_json(&serde_json::to_value(&memory).map_err(io_err)?),
-        StoreOutcome::Duplicate(duplicate) => print_json(&json!({
-            "stored": false,
-            "duplicate_of": {
-                "id": duplicate.memory.id,
-                "similarity": duplicate.similarity,
-            },
-        })),
+        StoreOutcome::Duplicate(duplicate) => {
+            println!(
+                "No se guardó: ya existe una memoria muy parecida ({}, similitud {:.2}):",
+                duplicate.memory.id, duplicate.similarity
+            );
+            println!("{}", duplicate.memory.content);
+            Ok(())
+        }
     }
 }
 
-fn run_search(query: &str, project: Option<&str>, limit: usize) -> Result<(), MemoryError> {
+fn run_search(
+    query: &str,
+    project: Option<&str>,
+    limit: usize,
+    kind: Option<&str>,
+) -> Result<(), MemoryError> {
+    let kind = parse_kind(kind)?;
     let cwd = std::env::current_dir().map_err(io_err)?;
     let project = resolve_project(project, env_project().as_deref(), &cwd)?;
     let service = build_service(&data_dir()?, false)?;
-    let hits = service.search(&project, query, limit, &SearchFilter::default())?;
+    let hits = service.search(
+        &project,
+        query,
+        limit,
+        &SearchFilter {
+            kind,
+            ..Default::default()
+        },
+    )?;
     print_json(&json!({
         "project_id": project,
         "results": serde_json::to_value(&hits).map_err(io_err)?,
     }))
+}
+
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const LIST_LINE_MAX: usize = 100;
+
+fn first_line_truncated(content: &str) -> String {
+    let line = content.lines().next().unwrap_or("");
+    let mut chars = line.chars();
+    let head: String = chars.by_ref().take(LIST_LINE_MAX).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn run_list(
+    project: Option<&str>,
+    all: bool,
+    kind: Option<&str>,
+    limit: usize,
+) -> Result<(), MemoryError> {
+    let kind = parse_kind(kind)?;
+    let Some(store) = Store::open_existing(&db_path(&data_dir()?), BUSY_TIMEOUT)? else {
+        println!("No hay memorias.");
+        return Ok(());
+    };
+    let project_id = if all {
+        None
+    } else {
+        let cwd = std::env::current_dir().map_err(io_err)?;
+        Some(resolve_project(project, env_project().as_deref(), &cwd)?)
+    };
+    let memories = store.list_memories(&ListFilter {
+        project_id,
+        kind,
+        limit: Some(limit),
+    })?;
+    if memories.is_empty() {
+        println!("No hay memorias.");
+        return Ok(());
+    }
+    for m in &memories {
+        let id: String = m.id.chars().take(8).collect();
+        let date: String = m.updated_at.chars().take(10).collect();
+        let project_col = if all {
+            format!("{}  ", m.project_id)
+        } else {
+            String::new()
+        };
+        println!(
+            "{id}  {date}  {}  {project_col}{}",
+            m.kind.as_str(),
+            first_line_truncated(&m.content)
+        );
+    }
+    Ok(())
+}
+
+fn run_export(file: &Path, project: Option<&str>) -> Result<(), MemoryError> {
+    let exported = match Store::open_existing(&db_path(&data_dir()?), BUSY_TIMEOUT)? {
+        Some(store) => export(&store, project)?,
+        None => ExportFile {
+            format: EXPORT_FORMAT.to_string(),
+            version: EXPORT_VERSION,
+            exported_at: Utc::now().to_rfc3339(),
+            memories: Vec::new(),
+        },
+    };
+    let text = serde_json::to_string_pretty(&exported).map_err(io_err)?;
+    std::fs::write(file, text).map_err(|e| io_err(format!("{}: {e}", file.display())))?;
+    println!(
+        "exportadas {} memorias a {}",
+        exported.memories.len(),
+        file.display()
+    );
+    Ok(())
+}
+
+fn run_import(file: &Path) -> Result<(), MemoryError> {
+    let text = std::fs::read_to_string(file)
+        .map_err(|e| MemoryError::InvalidInput(format!("{}: {e}", file.display())))?;
+    let parsed = parse_export(&text)?;
+    let mut service = build_service(&data_dir()?, false)?;
+    let report = import(&mut service, parsed)?;
+    println!(
+        "importadas {}, omitidas {}",
+        report.imported, report.skipped
+    );
+    Ok(())
 }
