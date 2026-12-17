@@ -11,7 +11,7 @@ pub struct SearchConfig {
     pub recency_half_life_days: f64,
 }
 
-/// Calibrated with `tests/benchmark.rs` (e5-small + jina-reranker-v2):
+/// Calibrated with `tests/benchmark.rs` (e5-small + jina-reranker-v2 int8):
 /// - `min_cosine` only trims the vector candidate list; e5 cosines of unrelated
 ///   text reach ~0.83, so the re-ranker is what rejects off-topic results.
 /// - `min_rerank_score`: relevant answers score >= 0.62, unrelated candidates
@@ -62,13 +62,10 @@ const NEGATION_MARKERS: &[&str] = &[
     "descartada",
     "se descartó",
     "rechazamos",
-    "rechazado",
-    "rechazada",
     "se rechazó",
     "no usaremos",
     "no se usará",
     "no se usarán",
-    "no usamos",
 ];
 
 fn has_negation_marker(text: &str) -> bool {
@@ -97,6 +94,18 @@ mod tests {
         assert!(!is_discarded_decision(
             "¿Qué cola usamos?",
             "Usamos SQS FIFO."
+        ));
+    }
+
+    #[test]
+    fn plain_negatives_are_not_discarded_decisions() {
+        assert!(!is_discarded_decision(
+            "¿usamos ORM?",
+            "No usamos ORM, usamos SQL a mano."
+        ));
+        assert!(!is_discarded_decision(
+            "error de red",
+            "Error: conexión rechazada por el servidor"
         ));
     }
 

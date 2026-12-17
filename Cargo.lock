@@ -1712,6 +1712,7 @@ dependencies = [
  "clap",
  "dirs",
  "fastembed",
+ "hf-hub",
  "rusqlite",
  "serde",
  "serde_json",
