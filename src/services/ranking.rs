@@ -26,7 +26,11 @@ impl Default for SearchConfig {
             recency_weight_rerank: 0.05,
             recency_weight_rrf: 0.002,
             recency_half_life_days: 30.0,
-            duplicate_threshold: 0.92,
+            // Calibrado con tests/duplicates.rs (e5-small int8, producto punto):
+            // Stored: Postgres->Redis 0.8938, SQS->Kafka 0.9024, deploy prod->staging 0.9044
+            // Duplicate: Postgres 15->16 0.9821, webhook Stripe 0.9769, cargo test 0.9739
+            // 0.94 deja ~0.034 de margen por ambos lados.
+            duplicate_threshold: 0.94,
         }
     }
 }
