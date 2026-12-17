@@ -1,12 +1,18 @@
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use uuid::Uuid;
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub struct MemoryRecord {
-    pub id: Uuid,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Memory {
+    pub id: String,
     pub project_id: String,
     pub content: String,
-    pub embedding: Vec<f32>,
-    pub metadata: Value,
+    pub metadata: serde_json::Value,
+    /// RFC 3339, UTC.
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchHit {
+    #[serde(flatten)]
+    pub memory: Memory,
+    pub score: f64,
 }

@@ -1,1 +1,2 @@
-pub mod memory_service;
+pub mod chunking;
+pub mod lexical;
