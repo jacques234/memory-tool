@@ -165,6 +165,21 @@ fn hub_api(models_dir: &Path, progress: bool) -> Result<Api, MemoryError> {
         .map_err(model_err)
 }
 
+/// Local paths of `files`, in order. A file already on disk is used as is;
+/// only a missing one goes through `fetch` (the network).
+fn resolve_files(
+    models_dir: &Path,
+    files: [HubFile; 5],
+    fetch: impl Fn(HubFile) -> Result<PathBuf, MemoryError>,
+) -> Result<[PathBuf; 5], MemoryError> {
+    let locate = |f: HubFile| match cached_file(models_dir, f) {
+        Some(path) => Ok(path),
+        None => fetch(f),
+    };
+    let [a, b, c, d, e] = files;
+    Ok([locate(a)?, locate(b)?, locate(c)?, locate(d)?, locate(e)?])
+}
+
 /// Local paths of `files`, in order. Downloads the missing ones only when
 /// `allow_download`; otherwise a missing file is `ModelsMissing`.
 fn local_paths(
@@ -177,12 +192,10 @@ fn local_paths(
     } else {
         None
     };
-    let locate = |f: HubFile| match &api {
+    resolve_files(models_dir, files, |f| match &api {
         Some(api) => api.repo(f.repo()).get(f.file).map_err(model_err),
-        None => cached_file(models_dir, f).ok_or(MemoryError::ModelsMissing),
-    };
-    let [a, b, c, d, e] = files;
-    Ok([locate(a)?, locate(b)?, locate(c)?, locate(d)?, locate(e)?])
+        None => Err(MemoryError::ModelsMissing),
+    })
 }
 
 /// Reads the tokenizer files (paths in `TOKENIZER_FILES` order).
@@ -370,5 +383,48 @@ mod tests {
         for f in embedding_files().into_iter().chain(reranker_files()) {
             assert_eq!(f.revision.len(), 40, "{}", f.repo);
         }
+    }
+
+    fn legacy_cache(root: &Path, other_rev: bool) -> std::io::Result<()> {
+        for f in embedding_files().into_iter().chain(reranker_files()) {
+            let repo = root.join(f.repo().folder_name());
+            std::fs::create_dir_all(repo.join("refs"))?;
+            std::fs::write(repo.join("refs").join("main"), f.revision)?;
+            let rev = if other_rev {
+                "0".repeat(40)
+            } else {
+                f.revision.to_string()
+            };
+            let path = repo.join("snapshots").join(rev).join(f.file);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, b"x")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refs_main_only_cache_resolves_without_fetching() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        legacy_cache(dir.path(), false)?;
+        assert!(models_present(dir.path()));
+        let paths = resolve_files(dir.path(), embedding_files(), |_| {
+            Err(MemoryError::Model("fetch must not be called".into()))
+        })?;
+        assert!(paths.iter().all(|p| p.is_file()));
+        Ok(())
+    }
+
+    #[test]
+    fn differently_pinned_snapshot_is_not_present() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        legacy_cache(dir.path(), true)?;
+        assert!(!models_present(dir.path()));
+        let fetched = resolve_files(dir.path(), embedding_files(), |_| {
+            Err(MemoryError::ModelsMissing)
+        });
+        assert!(fetched.is_err());
+        Ok(())
     }
 }
