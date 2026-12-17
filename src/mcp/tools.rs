@@ -1,12 +1,18 @@
 use crate::domain::error::MemoryError;
 use crate::domain::models::Kind;
-use crate::services::memory_service::{MemoryService, NewMemory, SearchFilter, StoreOutcome};
+use crate::services::memory_service::{
+    MemoryChanges, MemoryService, NewMemory, SearchFilter, StoreOutcome,
+};
 use crate::services::project::resolve_project;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::Path;
 
 const DEFAULT_LIMIT: usize = 10;
+const DUPLICATE_PREVIEW_CHARS: usize = 300;
+const DUPLICATE_HINT: &str = "Ya existe una memoria muy parecida. Si el hecho cambió, usa memory_update con ese id; si es distinta, vuelve a llamar con force: true.";
+
+const STORE_DESCRIPTION: &str = "Store a piece of long-term memory for a project. The text is embedded locally and saved so it can be recalled later with memory_search. Choose a kind (default project):\n- project: General project facts (structure, delivery status).\n- decision: Design or architecture decisions and their reason.\n- gotcha: Traps: odd errors, order that matters, missing variables.\n- command: Commands to build, test or run.\n- preference: The user's preferences for this project.\nIf the result has stored: false, a very similar memory already exists: call memory_update with the returned duplicate_of.id if the fact changed, or call memory_store again with force: true if it is a different memory.";
 
 const PROJECT_ID_DESCRIPTION: &str = "Repository or project name. Always pass it; if omitted it is inferred from the git repository the server runs in, and the call fails if that is not possible.";
 
@@ -19,6 +25,8 @@ pub struct Context<'a> {
 struct StoreArguments {
     project_id: Option<String>,
     content: String,
+    kind: Option<String>,
+    force: Option<bool>,
     metadata: Option<Value>,
 }
 
@@ -27,6 +35,7 @@ struct SearchArguments {
     project_id: Option<String>,
     query: String,
     limit: Option<i64>,
+    kind: Option<String>,
     metadata: Option<Value>,
 }
 
@@ -35,13 +44,21 @@ struct DeleteArguments {
     id: String,
 }
 
+#[derive(Deserialize)]
+struct UpdateArguments {
+    id: String,
+    content: Option<String>,
+    kind: Option<String>,
+    metadata: Option<Value>,
+}
+
 /// Tool definitions returned by `tools/list`.
 pub fn definitions() -> Value {
     json!([
         {
             "name": "memory_store",
             "title": "Store memory",
-            "description": "Store a piece of long-term memory for a project. The text is embedded locally and saved so it can be recalled later with memory_search.",
+            "description": STORE_DESCRIPTION,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -58,6 +75,12 @@ pub fn definitions() -> Value {
                     "metadata": {
                         "type": "object",
                         "description": "Optional JSON object stored with the memory, usable later as a search filter."
+                    },
+                    "kind": kind_schema("Kind of memory; defaults to project."),
+                    "force": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Store even if a very similar memory already exists."
                     }
                 },
                 "required": ["content"]
@@ -89,7 +112,8 @@ pub fn definitions() -> Value {
                     "metadata": {
                         "type": "object",
                         "description": "Optional JSON object; only memories whose metadata contains it are returned."
-                    }
+                    },
+                    "kind": kind_schema("Optional; only memories of this kind are returned.")
                 },
                 "required": ["query"]
             }
@@ -105,6 +129,32 @@ pub fn definitions() -> Value {
                         "type": "string",
                         "minLength": 1,
                         "description": "Id of the memory to delete."
+                    }
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "memory_update",
+            "title": "Update memory",
+            "description": "Update an existing memory by id. Use it when a fact changed instead of deleting and storing again.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Id of the memory to update."
+                    },
+                    "content": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "New text for the memory."
+                    },
+                    "kind": kind_schema("New kind for the memory."),
+                    "metadata": {
+                        "type": "object",
+                        "description": "New JSON object replacing the memory metadata."
                     }
                 },
                 "required": ["id"]
@@ -126,21 +176,29 @@ pub fn call(
             let args: StoreArguments = parse_arguments(name, arguments)?;
             run(service, |service| {
                 let project = project_of(context, args.project_id.as_deref())?;
+                let kind = parse_kind(args.kind.as_deref())?.unwrap_or(Kind::Project);
                 let outcome = service.store(NewMemory {
                     project_id: &project,
                     content: &args.content,
-                    kind: Kind::Project,
+                    kind,
                     metadata: args.metadata,
-                    force: false,
+                    force: args.force.unwrap_or(false),
                 })?;
                 match outcome {
-                    StoreOutcome::Stored(memory) => to_json(&memory),
+                    StoreOutcome::Stored(memory) => {
+                        let mut body = to_json(&memory)?;
+                        body["stored"] = json!(true);
+                        Ok(body)
+                    }
                     StoreOutcome::Duplicate(duplicate) => Ok(json!({
                         "stored": false,
                         "duplicate_of": {
                             "id": duplicate.memory.id,
+                            "kind": duplicate.memory.kind,
+                            "content": duplicate.memory.content.chars().take(DUPLICATE_PREVIEW_CHARS).collect::<String>(),
                             "similarity": duplicate.similarity,
                         },
+                        "hint": DUPLICATE_HINT,
                     })),
                 }
             })
@@ -160,7 +218,7 @@ pub fn call(
                 };
                 let filter = SearchFilter {
                     metadata: args.metadata,
-                    kind: None,
+                    kind: parse_kind(args.kind.as_deref())?,
                 };
                 let hits = service.search(&project, &args.query, limit, &filter)?;
                 Ok(json!({ "project_id": project, "results": to_json(&hits)? }))
@@ -172,12 +230,39 @@ pub fn call(
                 Ok(json!({ "deleted": service.delete(&args.id)? }))
             })
         }
+        "memory_update" => {
+            let args: UpdateArguments = parse_arguments(name, arguments)?;
+            run(service, |service| {
+                let kind = parse_kind(args.kind.as_deref())?;
+                let memory = service.update(
+                    &args.id,
+                    MemoryChanges {
+                        content: args.content,
+                        kind,
+                        metadata: args.metadata,
+                    },
+                )?;
+                to_json(&memory)
+            })
+        }
         other => return Err(format!("unknown tool: {other}")),
     };
     Ok(match outcome {
         Ok(value) => text_content(value.to_string(), false),
         Err(error) => text_content(error.to_string(), true),
     })
+}
+
+fn kind_schema(description: &str) -> Value {
+    json!({
+        "type": "string",
+        "enum": Kind::ALL.iter().map(|kind| kind.as_str()).collect::<Vec<_>>(),
+        "description": description
+    })
+}
+
+fn parse_kind(kind: Option<&str>) -> Result<Option<Kind>, MemoryError> {
+    kind.map(Kind::parse).transpose()
 }
 
 fn run(

@@ -70,7 +70,7 @@ fn test_initialize_negotiates_version_and_advertises_tools() -> Result<(), TestE
 }
 
 #[test]
-fn test_tools_list_has_three_tools() -> Result<(), TestError> {
+fn test_tools_list_has_four_tools() -> Result<(), TestError> {
     let (_dir, mut server) = server()?;
     let response = call(
         &mut server,
@@ -81,7 +81,15 @@ fn test_tools_list_has_three_tools() -> Result<(), TestError> {
         .as_array()
         .ok_or("tools must be an array")?;
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert_eq!(names, ["memory_store", "memory_search", "memory_delete"]);
+    assert_eq!(
+        names,
+        [
+            "memory_store",
+            "memory_search",
+            "memory_delete",
+            "memory_update"
+        ]
+    );
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object");
         let required = tool["inputSchema"]["required"]
@@ -119,6 +127,7 @@ fn test_store_then_search_roundtrip() -> Result<(), TestError> {
             "kind",
             "metadata",
             "project_id",
+            "stored",
             "updated_at"
         ]
     );
@@ -190,7 +199,7 @@ fn test_service_error_is_tool_error_not_crash() -> Result<(), TestError> {
         &mut server,
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
     )?;
-    assert_eq!(list["result"]["tools"].as_array().map(Vec::len), Some(3));
+    assert_eq!(list["result"]["tools"].as_array().map(Vec::len), Some(4));
     let response = tool_call(
         &mut server,
         "memory_search",
@@ -299,7 +308,7 @@ fn test_run_stdio_survives_invalid_utf8_line() -> Result<(), TestError> {
     assert!(parse["id"].is_null());
     let list: Value = serde_json::from_str(lines[1])?;
     assert_eq!(list["id"], 2);
-    assert_eq!(list["result"]["tools"].as_array().map(Vec::len), Some(3));
+    assert_eq!(list["result"]["tools"].as_array().map(Vec::len), Some(4));
     Ok(())
 }
 
@@ -318,5 +327,162 @@ fn test_delete_schema_only_takes_id() -> Result<(), TestError> {
         .keys()
         .collect();
     assert_eq!(properties, ["id"]);
+    Ok(())
+}
+
+const KINDS: [&str; 5] = ["project", "decision", "gotcha", "command", "preference"];
+
+fn tools_list(server: &mut McpServer) -> Result<Value, TestError> {
+    let response = call(
+        server,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )?;
+    Ok(response["result"]["tools"].clone())
+}
+
+fn body_of(response: &Value) -> Result<Value, TestError> {
+    Ok(serde_json::from_str(text_of(response)?)?)
+}
+
+#[test]
+fn tools_list_has_update_and_kind() -> Result<(), TestError> {
+    let (_dir, mut server) = server()?;
+    let tools = tools_list(&mut server)?;
+    let find = |name: &str| {
+        tools
+            .as_array()
+            .and_then(|t| t.iter().find(|x| x["name"] == name))
+    };
+    let store = find("memory_store").ok_or("store")?;
+    let search = find("memory_search").ok_or("search")?;
+    let update = find("memory_update").ok_or("update")?;
+    for tool in [store, search, update] {
+        assert_eq!(
+            tool["inputSchema"]["properties"]["kind"]["enum"],
+            json!(KINDS)
+        );
+    }
+    assert_eq!(
+        store["inputSchema"]["properties"]["force"]["type"],
+        "boolean"
+    );
+    assert_eq!(update["inputSchema"]["required"], json!(["id"]));
+    for key in ["id", "content", "kind", "metadata"] {
+        assert!(update["inputSchema"]["properties"][key].is_object());
+    }
+    assert_eq!(
+        update["description"],
+        "Update an existing memory by id. Use it when a fact changed instead of deleting and storing again."
+    );
+    Ok(())
+}
+
+#[test]
+fn store_success_has_stored_true() -> Result<(), TestError> {
+    let (_dir, mut server) = server()?;
+    let response = tool_call(
+        &mut server,
+        "memory_store",
+        json!({"project_id": "p", "content": "uses cargo nextest", "kind": "command"}),
+    )?;
+    let body = body_of(&response)?;
+    assert_eq!(body["stored"], true);
+    assert!(body["id"].is_string());
+    assert_eq!(body["kind"], "command");
+    Ok(())
+}
+
+#[test]
+fn store_reports_duplicate() -> Result<(), TestError> {
+    let (_dir, mut server) = server()?;
+    let long = "é".repeat(400);
+    let args = json!({"project_id": "p", "content": long});
+    let first = body_of(&tool_call(&mut server, "memory_store", args.clone())?)?;
+    let second = tool_call(&mut server, "memory_store", args.clone())?;
+    assert_eq!(second["result"]["isError"], false);
+    let body = body_of(&second)?;
+    assert_eq!(body["stored"], false);
+    assert_eq!(body["duplicate_of"]["id"], first["id"]);
+    assert_eq!(body["duplicate_of"]["kind"], "project");
+    let shown = body["duplicate_of"]["content"].as_str().ok_or("content")?;
+    assert_eq!(shown.chars().count(), 300);
+    assert!(body["duplicate_of"]["similarity"].is_number());
+    assert_eq!(
+        body["hint"],
+        "Ya existe una memoria muy parecida. Si el hecho cambió, usa memory_update con ese id; si es distinta, vuelve a llamar con force: true."
+    );
+    let mut forced = args;
+    forced["force"] = json!(true);
+    let third = body_of(&tool_call(&mut server, "memory_store", forced)?)?;
+    assert_eq!(third["stored"], true);
+    Ok(())
+}
+
+#[test]
+fn update_tool_changes_memory() -> Result<(), TestError> {
+    let (_dir, mut server) = server()?;
+    let stored = body_of(&tool_call(
+        &mut server,
+        "memory_store",
+        json!({"project_id": "p", "content": "old fact about caching"}),
+    )?)?;
+    let updated = tool_call(
+        &mut server,
+        "memory_update",
+        json!({"id": stored["id"], "content": "brand new fact about queues", "kind": "decision"}),
+    )?;
+    assert_eq!(updated["result"]["isError"], false);
+    let memory = body_of(&updated)?;
+    assert_eq!(memory["content"], "brand new fact about queues");
+    assert_eq!(memory["kind"], "decision");
+    let found = body_of(&tool_call(
+        &mut server,
+        "memory_search",
+        json!({"project_id": "p", "query": "brand new fact about queues", "kind": "decision"}),
+    )?)?;
+    assert_eq!(found["results"][0]["id"], stored["id"]);
+
+    let nothing = tool_call(&mut server, "memory_update", json!({"id": stored["id"]}))?;
+    assert_eq!(nothing["result"]["isError"], true);
+    let missing = tool_call(
+        &mut server,
+        "memory_update",
+        json!({"id": "nope", "content": "x"}),
+    )?;
+    assert_eq!(missing["result"]["isError"], true);
+    Ok(())
+}
+
+#[test]
+fn invalid_kind_is_tool_error() -> Result<(), TestError> {
+    let (_dir, mut server) = server()?;
+    let response = tool_call(
+        &mut server,
+        "memory_store",
+        json!({"project_id": "p", "content": "x y z", "kind": "nota"}),
+    )?;
+    assert_eq!(response["result"]["isError"], true);
+    let text = text_of(&response)?;
+    for kind in KINDS {
+        assert!(text.contains(kind), "{text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn search_results_have_kind_and_updated_at() -> Result<(), TestError> {
+    let (_dir, mut server) = server()?;
+    tool_call(
+        &mut server,
+        "memory_store",
+        json!({"project_id": "p", "content": "port 8080 is taken", "kind": "gotcha"}),
+    )?;
+    let found = body_of(&tool_call(
+        &mut server,
+        "memory_search",
+        json!({"project_id": "p", "query": "port 8080 is taken"}),
+    )?)?;
+    assert_eq!(found["results"][0]["kind"], "gotcha");
+    assert!(found["results"][0]["updated_at"].is_string());
     Ok(())
 }
