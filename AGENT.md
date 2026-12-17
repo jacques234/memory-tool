@@ -22,15 +22,15 @@ Objetivo: un único binario `memory-tool` que da memoria vectorial de largo plaz
 
 ## Estructura de módulos (`src/`)
 
-- `main.rs`, `cli.rs`: punto de entrada y comandos (`mcp`, `setup`, `doctor`, `store`, `search`).
+- `main.rs`, `cli.rs`: punto de entrada y comandos (`mcp`, `setup`, `doctor`, `store`, `search`, `list`, `export`, `import`, `context`).
 - `domain/`: `models.rs`, `error.rs`, `ports.rs` (traits `Embedder` y `Reranker`).
-- `services/`: `chunking`, `lexical`, `metadata`, `ranking`, `project`, `memory_service` (`MemoryService`).
-- `infrastructure/`: `paths`, `store` (SQLite), `models` (fastembed), `agents`, `doctor`.
-- `mcp/`: `mod.rs` (JSON-RPC síncrono) y `tools.rs` (`memory_store`, `memory_search`, `memory_delete`).
+- `services/`: `chunking`, `lexical`, `metadata`, `ranking`, `project`, `memory_service` (`MemoryService`: `store` con detección de duplicados, `update`, `search`), `transfer` (export/import JSON), `context` (texto del hook de inicio).
+- `infrastructure/`: `paths`, `store` (SQLite, esquema v2 con `kind` y `updated_at`), `models` (fastembed), `agents`, `hooks` (hooks de inicio y bloques gestionados de instrucciones; `instructions.md`), `doctor`.
+- `mcp/`: `mod.rs` (JSON-RPC síncrono) y `tools.rs` (`memory_store`, `memory_search`, `memory_update`, `memory_delete`).
 - `tests/`: integración con `HashEmbedder` y reranker falsos (`tests/common`), más `benchmark.rs` y `models.rs` (`--ignored`, modelos reales).
 
 **Regla de dependencia:** `domain/` no depende de nada. `services/` depende de `domain/`; los modelos entran solo por los puertos `Embedder` y `Reranker`, pero el almacenamiento no tiene puerto: `services/memory_service.rs` usa directamente `infrastructure::store::Store` (y `ChunkRow`). `cli.rs` (`build_service`) monta el servicio con las implementaciones concretas y `mcp/` lo recibe ya construido.
 
 ## Estado actual
 
-Rama activa `feature/slice-9-binario-local`. Slice 9 (binario único local-first) completado; ver `BACKLOG.md`.
+Rama activa `feature/slice-10-ciclo-de-vida`. Slice 10 (ciclo de vida de las memorias) completado; ver `BACKLOG.md`.

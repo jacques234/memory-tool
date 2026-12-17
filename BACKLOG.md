@@ -1,6 +1,6 @@
 # Backlog: Vector Memory Agent API
 
-> Estado actual: rama `feature/slice-9-binario-local`. Slice 9 (binario único local-first) completado; los slices 0-8 corresponden a la pila Docker anterior (etiqueta `v0.1-docker`).
+> Estado actual: rama `feature/slice-10-ciclo-de-vida`. Slice 10 (ciclo de vida de las memorias) completado; los slices 0-8 corresponden a la pila Docker anterior (etiqueta `v0.1-docker`).
 
 ## Slice 0: Infraestructura y Entorno
 
@@ -71,3 +71,11 @@
 - [x] `setup` para Claude Code, Codex y Kiro, sin pisar otras entradas y con copia `.bak`.
 - [x] Benchmark RAG de 8 escenarios portado a `tests/benchmark.rs`.
 - [x] Distribución con `dist` (instaladores `shell` y `powershell`), README y documentación.
+
+## Slice 10: Ciclo de vida de las memorias
+
+- [x] Tipos de memoria (`project`, `decision`, `gotcha`, `command`, `preference`) con esquema SQLite v2 (`kind`, `updated_at`) y migración automática desde v1.
+- [x] Detección de duplicados en `memory_store` (`stored: false` + `duplicate_of`, umbral 0,94, `force`) y nueva herramienta `memory_update`.
+- [x] CLI `list`, `export` e `import` (formato `memory-tool-export` v1, sin embeddings).
+- [x] `memory-tool context` y `setup` instala el hook `SessionStart` y las instrucciones en Claude Code y Codex; en Kiro Crew imprime los pasos del panel y crea el steering si no existe.
+- [x] `doctor` informa del hook y de las instrucciones por agente; README y documentación al día.
