@@ -1,0 +1,214 @@
+use memory_tool::domain::error::MemoryError;
+use memory_tool::infrastructure::agents::{
+    check, configure, find_on_path, merge_codex_config, merge_kiro_config, Agent, AgentStatus,
+    SetupOutcome,
+};
+use std::path::Path;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const SPACED: &str = r"C:\Users\DELL I7\.cargo\bin\memory-tool.exe";
+
+fn kiro_json(text: &str) -> Result<serde_json::Value, serde_json::Error> {
+    serde_json::from_str(text)
+}
+
+#[test]
+fn kiro_merge_into_empty() -> TestResult {
+    let out = merge_kiro_config(None, Path::new("/bin/mt"))?;
+    let v = kiro_json(&out)?;
+    assert_eq!(v["mcpServers"]["memory-tool"]["command"], "/bin/mt");
+    assert_eq!(
+        v["mcpServers"]["memory-tool"]["args"],
+        serde_json::json!(["mcp"])
+    );
+    Ok(())
+}
+
+#[test]
+fn kiro_merge_keeps_other_servers() -> TestResult {
+    let existing = r#"{"theme":"dark","mcpServers":{"otro":{"command":"x","args":["a"]}}}"#;
+    let out = merge_kiro_config(Some(existing), Path::new("/bin/mt"))?;
+    let v = kiro_json(&out)?;
+    assert_eq!(v["theme"], "dark");
+    assert_eq!(v["mcpServers"]["otro"]["command"], "x");
+    assert_eq!(v["mcpServers"]["memory-tool"]["command"], "/bin/mt");
+    Ok(())
+}
+
+#[test]
+fn kiro_merge_is_idempotent() -> TestResult {
+    let once = merge_kiro_config(Some(r#"{"a":1}"#), Path::new("/bin/mt"))?;
+    let twice = merge_kiro_config(Some(&once), Path::new("/bin/mt"))?;
+    assert_eq!(once, twice);
+    Ok(())
+}
+
+#[test]
+fn kiro_invalid_json_is_refused() {
+    let r = merge_kiro_config(Some("{no json"), Path::new("/bin/mt"));
+    assert!(matches!(r, Err(MemoryError::Config(_))));
+}
+
+#[test]
+fn codex_merge_keeps_comments_and_tables() -> TestResult {
+    let existing =
+        "# mi comentario\nmodel = \"x\"\n\n[mcp_servers.otro]\ncommand = \"o\"\nargs = []\n";
+    let out = merge_codex_config(Some(existing), Path::new("/bin/mt"))?;
+    assert!(out.contains("# mi comentario"));
+    assert!(out.contains("model = \"x\""));
+    assert!(out.contains("[mcp_servers.otro]"));
+    let doc: toml_edit::DocumentMut = out.parse()?;
+    let entry = &doc["mcp_servers"]["memory-tool"];
+    assert_eq!(entry["command"].as_str(), Some("/bin/mt"));
+    assert_eq!(entry["args"].as_array().map(|a| a.len()), Some(1));
+    assert_eq!(entry["args"][0].as_str(), Some("mcp"));
+    let again = merge_codex_config(Some(&out), Path::new("/bin/mt"))?;
+    assert_eq!(out, again);
+    Ok(())
+}
+
+#[test]
+fn codex_invalid_toml_is_refused() {
+    let r = merge_codex_config(Some("= nope ["), Path::new("/bin/mt"));
+    assert!(matches!(r, Err(MemoryError::Config(_))));
+}
+
+#[test]
+fn merge_preserves_exe_path_with_spaces() -> TestResult {
+    let exe = Path::new(SPACED);
+    let v = kiro_json(&merge_kiro_config(None, exe)?)?;
+    assert_eq!(v["mcpServers"]["memory-tool"]["command"], SPACED);
+    let doc: toml_edit::DocumentMut = merge_codex_config(None, exe)?.parse()?;
+    assert_eq!(
+        doc["mcp_servers"]["memory-tool"]["command"].as_str(),
+        Some(SPACED)
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn finds_cmd_shim_on_path() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let shim = dir.path().join("claude.cmd");
+    std::fs::write(&shim, "@echo off\r\n")?;
+    let found = find_on_path("claude", dir.path().as_os_str(), dir.path());
+    assert_eq!(
+        found.map(|p| p.file_name().map(|n| n.to_os_string())),
+        Some(Some("claude.cmd".into()))
+    );
+    Ok(())
+}
+
+#[test]
+fn find_on_path_returns_none_when_absent() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    assert!(find_on_path("no-such-tool-xyz", dir.path().as_os_str(), dir.path()).is_none());
+    Ok(())
+}
+
+#[test]
+fn configure_kiro_writes_backup() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let settings = home.path().join(".kiro").join("settings");
+    std::fs::create_dir_all(&settings)?;
+    let original = r#"{"mcpServers":{"otro":{"command":"x"}}}"#;
+    std::fs::write(settings.join("mcp.json"), original)?;
+    let exe = Path::new(SPACED);
+
+    let outcome = configure(Agent::Kiro, exe, home.path())?;
+    assert!(matches!(outcome, SetupOutcome::Configured(_)));
+    assert_eq!(
+        std::fs::read_to_string(settings.join("mcp.json.bak"))?,
+        original
+    );
+    assert_eq!(
+        check(Agent::Kiro, exe, home.path()),
+        AgentStatus::Configured
+    );
+    let v = kiro_json(&std::fs::read_to_string(settings.join("mcp.json"))?)?;
+    assert_eq!(v["mcpServers"]["otro"]["command"], "x");
+    Ok(())
+}
+
+#[test]
+fn configure_kiro_refuses_unparsable_file_and_leaves_it() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let settings = home.path().join(".kiro").join("settings");
+    std::fs::create_dir_all(&settings)?;
+    std::fs::write(settings.join("mcp.json"), "{no json")?;
+    let r = configure(Agent::Kiro, Path::new("/bin/mt"), home.path());
+    assert!(matches!(r, Err(MemoryError::Config(_))));
+    assert_eq!(
+        std::fs::read_to_string(settings.join("mcp.json"))?,
+        "{no json"
+    );
+    assert!(!settings.join("mcp.json.bak").exists());
+    Ok(())
+}
+
+#[test]
+fn check_detects_other_exe() -> TestResult {
+    let home = tempfile::tempdir()?;
+    configure(Agent::Kiro, Path::new("/old/mt"), home.path())?;
+    assert_eq!(
+        check(Agent::Kiro, Path::new("/new/mt"), home.path()),
+        AgentStatus::PointsElsewhere("/old/mt".to_string())
+    );
+    Ok(())
+}
+
+#[test]
+fn check_not_configured_and_unreadable() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let exe = Path::new("/bin/mt");
+    assert_eq!(
+        check(Agent::Kiro, exe, home.path()),
+        AgentStatus::NotConfigured
+    );
+    assert_eq!(
+        check(Agent::Codex, exe, home.path()),
+        AgentStatus::NotConfigured
+    );
+    assert_eq!(
+        check(Agent::ClaudeCode, exe, home.path()),
+        AgentStatus::NotConfigured
+    );
+    std::fs::write(home.path().join(".claude.json"), "{no json")?;
+    assert!(matches!(
+        check(Agent::ClaudeCode, exe, home.path()),
+        AgentStatus::Unreadable(_)
+    ));
+    Ok(())
+}
+
+#[test]
+fn check_claude_code_reads_user_servers() -> TestResult {
+    let home = tempfile::tempdir()?;
+    std::fs::write(
+        home.path().join(".claude.json"),
+        r#"{"mcpServers":{"memory-tool":{"command":"/bin/mt","args":["mcp"]}}}"#,
+    )?;
+    assert_eq!(
+        check(Agent::ClaudeCode, Path::new("/bin/mt"), home.path()),
+        AgentStatus::Configured
+    );
+    Ok(())
+}
+
+#[test]
+fn check_codex_reads_config_toml() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let dir = home.path().join(".codex");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("config.toml"),
+        merge_codex_config(None, Path::new("/bin/mt"))?,
+    )?;
+    assert_eq!(
+        check(Agent::Codex, Path::new("/bin/mt"), home.path()),
+        AgentStatus::Configured
+    );
+    Ok(())
+}
