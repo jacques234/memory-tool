@@ -18,6 +18,7 @@ use crate::infrastructure::models::{
 use crate::infrastructure::paths::{data_dir, db_path, models_dir};
 use crate::infrastructure::store::{ListFilter, Store};
 use crate::mcp::{run_stdio, McpServer};
+use crate::services::context::{cwd_from_hook_input, render_context, CONTEXT_BUDGET};
 use crate::services::memory_service::{MemoryService, NewMemory, SearchFilter, StoreOutcome};
 use crate::services::project::{resolve_project, PROJECT_ENV};
 use crate::services::ranking::SearchConfig;
@@ -98,6 +99,11 @@ enum Command {
     },
     /// Import memories from a JSON file (needs the models; never downloads)
     Import { file: PathBuf },
+    /// Print the project memories as session-start context (no models; never fails)
+    Context {
+        #[arg(long)]
+        project: Option<String>,
+    },
 }
 
 pub fn build_service(data_dir: &Path, allow_download: bool) -> Result<MemoryService, MemoryError> {
@@ -130,7 +136,11 @@ fn print_json(value: &Value) -> Result<(), MemoryError> {
 }
 
 pub fn run() -> Result<(), MemoryError> {
-    match Cli::parse().command {
+    let command = Cli::parse().command;
+    if let Command::Context { project } = command {
+        run_context(project.as_deref());
+    }
+    match command {
         Command::Mcp => run_mcp(),
         Command::Setup { agent } => run_setup(agent),
         Command::Doctor { download } => run_doctor(download),
@@ -161,6 +171,7 @@ pub fn run() -> Result<(), MemoryError> {
         } => run_list(project.as_deref(), all, kind.as_deref(), limit),
         Command::Export { file, project } => run_export(&file, project.as_deref()),
         Command::Import { file } => run_import(&file),
+        Command::Context { .. } => Ok(()),
     }
 }
 
@@ -363,4 +374,91 @@ fn run_import(file: &Path) -> Result<(), MemoryError> {
         report.imported, report.skipped
     );
     Ok(())
+}
+
+/// Reads a hook's stdin (if piped) and returns its `cwd`, waiting at most 300 ms.
+/// The reader thread is detached: `run_context` exits the process afterwards.
+fn stdin_cwd() -> Option<PathBuf> {
+    use std::io::{IsTerminal, Read};
+    if std::io::stdin().is_terminal() {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut stdin = std::io::stdin().lock();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match stdin.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    // A hook sends one small JSON object; stop as soon as it parses.
+                    if cwd_from_hook_input(&String::from_utf8_lossy(&buf)).is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+    });
+    let input = rx.recv_timeout(Duration::from_millis(300)).ok()?;
+    cwd_from_hook_input(&input)
+}
+
+fn context_text(project: Option<&str>) -> Result<String, MemoryError> {
+    let current = std::env::current_dir().map_err(io_err)?;
+    let project_id = if project.is_some() {
+        resolve_project(project, None, &current)
+    } else {
+        let from_stdin = stdin_cwd().and_then(|cwd| resolve_project(None, None, &cwd).ok());
+        match from_stdin {
+            Some(id) => Ok(id),
+            None => resolve_project(None, env_project().as_deref(), &current),
+        }
+    };
+    let Ok(project_id) = project_id else {
+        return Ok(String::new());
+    };
+    let Some(store) = Store::open_existing(&db_path(&data_dir()?), Duration::from_secs(1))? else {
+        return Ok(String::new());
+    };
+    let memories = store.list_memories(&ListFilter {
+        project_id: Some(project_id.clone()),
+        kind: None,
+        limit: None,
+    })?;
+    Ok(render_context(&project_id, &memories, CONTEXT_BUDGET))
+}
+
+/// Never fails and never blocks: errors go to stderr, stdout stays empty, exit code 0.
+fn run_context(project: Option<&str>) -> ! {
+    match context_text(project) {
+        Ok(text) => {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(text.as_bytes());
+            let _ = out.flush();
+        }
+        Err(e) => eprintln!("memory-tool context: {e}"),
+    }
+    let _ = std::io::stderr().flush();
+    exit_now()
+}
+
+/// Ends the process without waiting for the detached stdin reader.
+/// On Windows `ExitProcess` can block while another thread sits in a
+/// synchronous read of an open pipe, so terminate the process directly.
+fn exit_now() -> ! {
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn TerminateProcess(process: isize, exit_code: u32) -> i32;
+        }
+        // SAFETY: both are plain kernel32 calls on the current process pseudo-handle.
+        unsafe {
+            TerminateProcess(GetCurrentProcess(), 0);
+        }
+    }
+    std::process::exit(0)
 }
