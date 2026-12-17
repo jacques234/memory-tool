@@ -233,6 +233,41 @@ fn discarded_decision_is_filtered() -> Result<(), TestError> {
     discarded_case(false)
 }
 
+// Two paragraphs of >= 80 chars: two chunks. The first one matches the query
+// best but mentions something discarded; the second one is the answer.
+const MARKER_PARAGRAPH: &str = "Durante el incidente de la cola de pagos se descartó un problema de DNS en los servidores de la cola de pagos.";
+const ANSWER_PARAGRAPH: &str = "La causa raíz del incidente fue un certificado TLS vencido en el balanceador interno de la plataforma.";
+
+fn discarded_chunk_case(with_reranker: bool) -> Result<(), TestError> {
+    let (reranker, seen) = ScriptedReranker::new(&[("TLS", 0.8)]);
+    let reranker: Option<Box<dyn memory_tool::domain::ports::Reranker>> = if with_reranker {
+        Some(Box::new(reranker))
+    } else {
+        None
+    };
+    let (_d, mut svc) = service(reranker)?;
+    let postmortem = svc.store(
+        "p",
+        &format!("{MARKER_PARAGRAPH}\n\n{ANSWER_PARAGRAPH}"),
+        None,
+    )?;
+    let hits = svc.search("p", "incidente cola de pagos", 5, None)?;
+    let ids: Vec<&str> = hits.iter().map(|h| h.memory.id.as_str()).collect();
+    assert_eq!(ids, vec![postmortem.id.as_str()]);
+    if with_reranker {
+        // The memory is represented by its neutral chunk.
+        let seen = seen.borrow();
+        assert_eq!(seen.as_slice(), [ANSWER_PARAGRAPH.to_string()]);
+    }
+    Ok(())
+}
+
+#[test]
+fn discarded_chunk_falls_back_to_next_chunk() -> Result<(), TestError> {
+    discarded_chunk_case(true)?;
+    discarded_chunk_case(false)
+}
+
 #[test]
 fn limit_is_honored_above_five() -> Result<(), TestError> {
     let (_d, mut svc) = service(None)?;

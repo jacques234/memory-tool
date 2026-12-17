@@ -156,19 +156,23 @@ impl MemoryService {
             None => Vec::new(),
         };
 
-        // Fuse, then keep the best chunk of each memory.
+        // Fuse, then keep the best chunk of each memory. Chunks that state a
+        // discarded decision are skipped, so their memory can still be
+        // represented by its next-best chunk.
         let fused = rrf_fuse(&[&vector_ids, &lexical_ids]);
         let mut seen: Vec<&str> = Vec::new();
         let mut best: Vec<(&ChunkRow, f64)> = Vec::new();
         for (id, score) in fused {
-            if let Some(chunk) = chunks.get(&id) {
-                if !seen.contains(&chunk.memory_id.as_str()) {
-                    seen.push(chunk.memory_id.as_str());
-                    best.push((chunk, score));
-                }
+            let Some(chunk) = chunks.get(&id) else {
+                continue;
+            };
+            if seen.contains(&chunk.memory_id.as_str()) || is_discarded_decision(query, &chunk.text)
+            {
+                continue;
             }
+            seen.push(chunk.memory_id.as_str());
+            best.push((chunk, score));
         }
-        best.retain(|(c, _)| !is_discarded_decision(query, &c.text));
         best.truncate((limit * 3).max(10));
 
         let now = Utc::now();
