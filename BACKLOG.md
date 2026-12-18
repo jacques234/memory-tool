@@ -1,6 +1,6 @@
 # Backlog: Vector Memory Agent API
 
-> Estado actual: rama `feature/slice-10-ciclo-de-vida`. Slice 10 (ciclo de vida de las memorias) completado; los slices 0-8 corresponden a la pila Docker anterior (etiqueta `v0.1-docker`).
+> Estado actual: rama `main`. Slice 10 (ciclo de vida de las memorias) completado; los slices 0-8 corresponden a la pila Docker anterior (etiqueta `v0.1-docker`).
 
 ## Slice 0: Infraestructura y Entorno
 

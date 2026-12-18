@@ -4,7 +4,14 @@ Memoria local de largo plazo para agentes de código (Claude Code, Codex, Kiro).
 
 ## Instalación
 
-Dos comandos:
+> **El repositorio es privado.** Los instaladores de una línea de abajo descargan sin credenciales, así que solo funcionan si el repositorio es público. Mientras sea privado, instala de una de estas formas:
+>
+> - **Binario de la release:** con tu sesión de GitHub abierta en el navegador, descarga desde la página de *Releases* el archivo de tu plataforma (`memory-tool-x86_64-pc-windows-msvc.zip`, `memory-tool-x86_64-unknown-linux-gnu.tar.xz` o `memory-tool-aarch64-apple-darwin.tar.xz`), descomprímelo y copia `memory-tool` (o `memory-tool.exe`) a una carpeta de tu `PATH`, por ejemplo `~/.cargo/bin`.
+> - **Desde el código fuente:** ver [Compilar desde el código fuente](#compilar-desde-el-código-fuente).
+>
+> Después sigue con el paso 2 (`memory-tool setup ...`).
+
+Dos comandos (repositorio público):
 
 ```bash
 # 1. Instalar el binario (Windows PowerShell)
@@ -28,14 +35,14 @@ winget install Microsoft.VCRedist.2015+.x64
 
 ### Compilar desde el código fuente
 
-El instalador requiere una release publicada y el repositorio público. Mientras tanto se compila con `cargo` (Rust 1.88 o superior):
+Con `cargo` (Rust 1.88 o superior):
 
 ```bash
-cargo install --locked --git https://github.com/jacques234/memory-tool --branch feature/slice-9-binario-local
+cargo install --locked --git https://github.com/jacques234/memory-tool
 memory-tool setup claude-code
 ```
 
-- `cargo install --git` sin `--branch` instala la rama por defecto, que hasta fusionar esta rama sigue siendo la versión antigua con Docker. Cuando se fusione, quita `--branch ...`.
+- Para instalar una versión concreta añade `--tag v<versión>`.
 - En Windows hacen falta las Build Tools de Visual Studio con la carga de trabajo "Desarrollo para el escritorio con C++" (MSVC y Windows SDK), además del runtime de Visual C++ de arriba.
 - Si el repositorio es privado, `cargo` necesita tus credenciales de git. La forma más simple es que use tu `git` (con su gestor de credenciales):
 

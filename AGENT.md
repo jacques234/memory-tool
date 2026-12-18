@@ -33,4 +33,4 @@ Objetivo: un único binario `memory-tool` que da memoria vectorial de largo plaz
 
 ## Estado actual
 
-Rama activa `feature/slice-10-ciclo-de-vida`. Slice 10 (ciclo de vida de las memorias) completado; ver `BACKLOG.md`.
+Rama activa `main`. Slice 10 (ciclo de vida de las memorias) completado; ver `BACKLOG.md`.
