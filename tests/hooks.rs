@@ -42,6 +42,18 @@ fn exe_name() -> &'static str {
     }
 }
 
+/// Crea un ejecutable vacío. En Unix un archivo solo se encuentra en el PATH
+/// si tiene permiso de ejecución; en Windows basta la extensión.
+fn write_fake_exe(path: &Path) -> std::io::Result<()> {
+    fs::write(path, "")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
 fn keys(v: &serde_json::Value) -> Vec<String> {
     v.as_object()
         .map(|o| o.keys().cloned().collect())
@@ -54,7 +66,7 @@ fn hook_command_uses_bare_name_on_path() -> TestResult {
     let bin = tmp.path().join("bin");
     fs::create_dir_all(&bin)?;
     let exe = bin.join(exe_name());
-    fs::write(&exe, "")?;
+    write_fake_exe(&exe)?;
     let path_var = std::env::join_paths([&bin])?;
     assert_eq!(hook_command(&exe, &path_var), "memory-tool context");
     Ok(())
@@ -240,7 +252,7 @@ fn install_writes_backup_once() -> TestResult {
     let bin = home.path().join("bin");
     fs::create_dir_all(&bin)?;
     let exe = bin.join(exe_name());
-    fs::write(&exe, "")?;
+    write_fake_exe(&exe)?;
     let path_var = std::env::join_paths([&bin])?;
 
     let first = install_session_hook(Agent::ClaudeCode, &exe, home.path(), &path_var)?;
