@@ -10,6 +10,7 @@ Usa el servidor MCP `memory-tool` como memoria a largo plazo de cada proyecto.
   - `command`: comandos para compilar, probar o levantar.
   - `preference`: preferencias del usuario sobre el proyecto.
   - `project`: hechos generales y estado de una entrega.
+- Guarda con `scope: "global"` solo lo que vale en cualquier repositorio (preferencias y convenciones del usuario, datos de su máquina); un hecho de un proyecto va en ese proyecto. `memory_search` ya devuelve las globales junto a las del proyecto, marcadas con `scope: "global"`.
 - No guardes secretos, tokens, contraseñas, cadenas de conexión ni datos de producción, ni lo que ya se lee fácil en el código o en git.
 - Una idea por memoria, corta y concreta, con nombres reales de archivos, comandos o commits. Termina con `**Why:**` (el motivo) y `**How to apply:**` (cuándo usarla).
 - Si un hecho cambió, guarda el nuevo con `memory_store` y `supersedes` con el `id` del anterior: el anterior queda como historial y deja de aparecer. Usa `memory_update` solo para corregir una memoria sin que cambie el hecho.

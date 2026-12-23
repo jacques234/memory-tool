@@ -373,7 +373,7 @@ fn tools_list_has_update_and_kind() -> Result<(), TestError> {
     }
     assert_eq!(
         update["description"],
-        "Edit an existing memory by id: fix its text, kind or metadata, flag it as rejected, or restore it. When the fact itself changed, use memory_store with supersedes so the old version is kept as history."
+        "Edit an existing memory by id: fix its text, kind or metadata, flag it as rejected, restore it, or make it global. When the fact itself changed, use memory_store with supersedes so the old version is kept as history."
     );
     Ok(())
 }
@@ -655,5 +655,158 @@ fn permanent_delete_cannot_be_restored() -> Result<(), TestError> {
         json!({"id": stored["id"], "restore": true}),
     )?;
     assert_eq!(restore["result"]["isError"], true);
+    Ok(())
+}
+
+#[test]
+fn tools_list_describes_the_scope_argument() -> Result<(), TestError> {
+    let (_dir, mut server) = server()?;
+    let tools = tools_list(&mut server)?;
+    let scope = |index: usize| tools[index]["inputSchema"]["properties"]["scope"].clone();
+    assert_eq!(scope(0)["enum"], json!(["project", "global"]));
+    assert_eq!(scope(1)["enum"], json!(["project", "global"]));
+    assert_eq!(scope(3)["enum"], json!(["global"]));
+    assert!(scope(2).is_null(), "memory_delete takes no scope");
+    for index in [0, 1, 3] {
+        assert!(scope(index)["description"].is_string());
+    }
+    Ok(())
+}
+
+#[test]
+fn global_store_needs_no_project_and_shows_up_in_every_project() -> Result<(), TestError> {
+    // The server runs outside a git repository: no project can be inferred.
+    let (_dir, mut server) = server()?;
+    let stored = tool_call(
+        &mut server,
+        "memory_store",
+        json!({"content": "the user wants conventional commits", "scope": "global", "kind": "preference"}),
+    )?;
+    assert_eq!(stored["result"]["isError"], false, "{stored}");
+    let memory = body_of(&stored)?;
+    assert_eq!(memory["stored"], true);
+    assert_eq!(memory["scope"], "global");
+    assert_eq!(memory["project_id"], "@global");
+
+    let local = body_of(&tool_call(
+        &mut server,
+        "memory_store",
+        json!({"project_id": "repo-a", "content": "commits in repo-a are squashed"}),
+    )?)?;
+    assert!(local.get("scope").is_none(), "{local}");
+
+    let found = body_of(&tool_call(
+        &mut server,
+        "memory_search",
+        json!({"project_id": "repo-a", "query": "commits"}),
+    )?)?;
+    assert_eq!(found["project_id"], "repo-a");
+    let results = found["results"].as_array().ok_or("results array")?;
+    assert_eq!(results.len(), 2);
+    for hit in results {
+        if hit["id"] == memory["id"] {
+            assert_eq!(hit["scope"], "global");
+        } else {
+            assert!(hit.get("scope").is_none(), "{hit}");
+        }
+    }
+
+    let elsewhere = body_of(&tool_call(
+        &mut server,
+        "memory_search",
+        json!({"project_id": "repo-b", "query": "conventional commits"}),
+    )?)?;
+    assert_eq!(elsewhere["results"][0]["id"], memory["id"]);
+    Ok(())
+}
+
+#[test]
+fn search_with_global_scope_returns_only_global_memories() -> Result<(), TestError> {
+    let (_dir, mut server) = server()?;
+    let global = body_of(&tool_call(
+        &mut server,
+        "memory_store",
+        json!({"content": "the user wants conventional commits", "scope": "global"}),
+    )?)?;
+    tool_call(
+        &mut server,
+        "memory_store",
+        json!({"project_id": "repo-a", "content": "commits in repo-a are squashed"}),
+    )?;
+    let found = body_of(&tool_call(
+        &mut server,
+        "memory_search",
+        json!({"query": "commits", "scope": "global"}),
+    )?)?;
+    let results = found["results"].as_array().ok_or("results array")?;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["id"], global["id"]);
+    Ok(())
+}
+
+#[test]
+fn update_with_global_scope_promotes_a_project_memory() -> Result<(), TestError> {
+    let (_dir, mut server) = server()?;
+    let stored = body_of(&tool_call(
+        &mut server,
+        "memory_store",
+        json!({"project_id": "repo-a", "content": "the user wants conventional commits"}),
+    )?)?;
+    let promoted = tool_call(
+        &mut server,
+        "memory_update",
+        json!({"id": stored["id"], "scope": "global"}),
+    )?;
+    assert_eq!(promoted["result"]["isError"], false, "{promoted}");
+    let promoted = body_of(&promoted)?;
+    assert_eq!(promoted["id"], stored["id"]);
+    assert_eq!(promoted["scope"], "global");
+
+    let elsewhere = body_of(&tool_call(
+        &mut server,
+        "memory_search",
+        json!({"project_id": "repo-b", "query": "conventional commits"}),
+    )?)?;
+    assert_eq!(elsewhere["results"][0]["id"], stored["id"]);
+
+    // A global memory is not sent back to a project with memory_update.
+    let back = tool_call(
+        &mut server,
+        "memory_update",
+        json!({"id": stored["id"], "scope": "project"}),
+    )?;
+    assert_eq!(back["result"]["isError"], true);
+    Ok(())
+}
+
+#[test]
+fn an_unknown_scope_is_a_tool_error() -> Result<(), TestError> {
+    let (_dir, mut server) = server()?;
+    let response = tool_call(
+        &mut server,
+        "memory_store",
+        json!({"project_id": "p", "content": "anything", "scope": "team"}),
+    )?;
+    assert_eq!(response["result"]["isError"], true);
+    assert!(text_of(&response)?.contains("project o global"));
+    Ok(())
+}
+
+#[test]
+fn a_duplicate_of_a_global_memory_says_so() -> Result<(), TestError> {
+    let (_dir, mut server) = server()?;
+    let global = body_of(&tool_call(
+        &mut server,
+        "memory_store",
+        json!({"content": "the user wants conventional commits", "scope": "global"}),
+    )?)?;
+    let again = body_of(&tool_call(
+        &mut server,
+        "memory_store",
+        json!({"project_id": "repo-a", "content": "the user wants conventional commits"}),
+    )?)?;
+    assert_eq!(again["stored"], false);
+    assert_eq!(again["duplicate_of"]["id"], global["id"]);
+    assert_eq!(again["duplicate_of"]["scope"], "global");
     Ok(())
 }

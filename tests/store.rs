@@ -59,7 +59,7 @@ fn insert_is_atomic() -> Result<(), TestError> {
     let chunks = vec![("ok".to_string(), emb(4)), ("bad".to_string(), emb(3))];
     let res = store.insert_memory(&m, &chunks);
     assert!(matches!(res, Err(MemoryError::InvalidInput(_))));
-    assert!(store.project_chunks("A")?.is_empty());
+    assert!(store.project_chunks(&["A"])?.is_empty());
     assert!(store.memories_by_ids(&[m.id])?.is_empty());
     Ok(())
 }
@@ -71,7 +71,7 @@ fn project_chunks_isolated_by_project() -> Result<(), TestError> {
     let b = memory("B", "dos", json!({}));
     store.insert_memory(&a, &[("uno".into(), emb(4))])?;
     store.insert_memory(&b, &[("dos".into(), emb(4))])?;
-    let rows = store.project_chunks("A")?;
+    let rows = store.project_chunks(&["A"])?;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].memory_id, a.id);
     assert_eq!(rows[0].metadata, json!({"env":"prod"}));
@@ -88,13 +88,13 @@ fn lexical_search_finds_code() -> Result<(), TestError> {
     let (_d, mut store) = temp_store("test-hash", 4)?;
     let m = memory("A", "código ERR_PG_LOCK_9042 en facturas", json!({}));
     store.insert_memory(&m, &[(m.content.clone(), emb(4))])?;
-    let id = store.project_chunks("A")?[0].chunk_id;
+    let id = store.project_chunks(&["A"])?[0].chunk_id;
     assert_eq!(
-        store.lexical_search("A", "\"ERR_PG_LOCK_9042\"", 5)?,
+        store.lexical_search(&["A"], "\"ERR_PG_LOCK_9042\"", 5)?,
         vec![id]
     );
     assert!(store
-        .lexical_search("B", "\"ERR_PG_LOCK_9042\"", 5)?
+        .lexical_search(&["B"], "\"ERR_PG_LOCK_9042\"", 5)?
         .is_empty());
     Ok(())
 }
@@ -104,7 +104,7 @@ fn lexical_ignores_accents() -> Result<(), TestError> {
     let (_d, mut store) = temp_store("test-hash", 4)?;
     let m = memory("A", "migración", json!({}));
     store.insert_memory(&m, &[("migración".into(), emb(4))])?;
-    assert_eq!(store.lexical_search("A", "\"migracion\"", 5)?.len(), 1);
+    assert_eq!(store.lexical_search(&["A"], "\"migracion\"", 5)?.len(), 1);
     Ok(())
 }
 
@@ -114,8 +114,8 @@ fn delete_removes_memory_chunks_and_fts() -> Result<(), TestError> {
     let m = memory("A", "borrame pronto", json!({}));
     store.insert_memory(&m, &[("borrame pronto".into(), emb(4))])?;
     assert!(store.delete_memory(&m.id)?);
-    assert!(store.project_chunks("A")?.is_empty());
-    assert!(store.lexical_search("A", "\"borrame\"", 5)?.is_empty());
+    assert!(store.project_chunks(&["A"])?.is_empty());
+    assert!(store.lexical_search(&["A"], "\"borrame\"", 5)?.is_empty());
     assert!(!store.delete_memory(&m.id)?);
     Ok(())
 }
@@ -143,7 +143,7 @@ fn concurrent_writers_do_not_fail() -> Result<(), TestError> {
         h.join().map_err(|_| "thread panicked")??;
     }
     let store = Store::open(&path, "test-hash", 4)?;
-    assert_eq!(store.project_chunks("A")?.len(), 100);
+    assert_eq!(store.project_chunks(&["A"])?.len(), 100);
     Ok(())
 }
 
@@ -218,7 +218,7 @@ fn migrates_v1_database_keeping_memories() -> Result<(), TestError> {
             serde_json::from_str::<serde_json::Value>(V1_METADATA[i])?
         );
     }
-    assert_eq!(store.lexical_search("A", "contenido1", 5)?.len(), 1);
+    assert_eq!(store.lexical_search(&["A"], "contenido1", 5)?.len(), 1);
     Ok(())
 }
 
@@ -286,8 +286,8 @@ fn update_replaces_chunks_and_fts() -> Result<(), TestError> {
     updated.kind = Kind::Gotcha;
     updated.updated_at = "2030-01-01T00:00:00+00:00".into();
     store.update_memory(&updated, Some(&[(updated.content.clone(), emb(4))]))?;
-    assert!(store.lexical_search("A", "alfa", 5)?.is_empty());
-    assert_eq!(store.lexical_search("A", "omega", 5)?.len(), 1);
+    assert!(store.lexical_search(&["A"], "alfa", 5)?.is_empty());
+    assert_eq!(store.lexical_search(&["A"], "omega", 5)?.len(), 1);
     let got = store.get_memory(&m.id)?.ok_or("missing")?;
     assert_eq!(got.content, "omega nuevo");
     assert_eq!(got.kind, Kind::Gotcha);
@@ -296,7 +296,7 @@ fn update_replaces_chunks_and_fts() -> Result<(), TestError> {
     // Without chunks the old ones stay.
     updated.kind = Kind::Command;
     store.update_memory(&updated, None)?;
-    assert_eq!(store.lexical_search("A", "omega", 5)?.len(), 1);
+    assert_eq!(store.lexical_search(&["A"], "omega", 5)?.len(), 1);
     Ok(())
 }
 
@@ -379,7 +379,7 @@ fn rows_written_by_v1_binary_are_readable() -> Result<(), TestError> {
     })?;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].updated_at, listed[0].created_at);
-    let chunks = store.project_chunks("A")?;
+    let chunks = store.project_chunks(&["A"])?;
     assert_eq!(chunks.len(), 1);
     assert_eq!(chunks[0].updated_at, chunks[0].created_at);
     Ok(())
@@ -632,15 +632,17 @@ fn superseding_hides_the_old_memory_and_links_it() -> Result<(), TestError> {
     );
 
     let active: Vec<String> = store
-        .project_chunks("A")?
+        .project_chunks(&["A"])?
         .into_iter()
         .map(|c| c.memory_id)
         .collect();
     assert_eq!(active, vec![new.id.clone()]);
-    assert_eq!(store.project_chunks_with_history("A")?.len(), 2);
-    assert!(store.lexical_search("A", "\"sqs\"", 5)?.is_empty());
+    assert_eq!(store.project_chunks_with_history(&["A"])?.len(), 2);
+    assert!(store.lexical_search(&["A"], "\"sqs\"", 5)?.is_empty());
     assert_eq!(
-        store.lexical_search_with_history("A", "\"sqs\"", 5)?.len(),
+        store
+            .lexical_search_with_history(&["A"], "\"sqs\"", 5)?
+            .len(),
         1
     );
     Ok(())
@@ -677,10 +679,10 @@ fn trashed_memory_is_hidden_until_restored() -> Result<(), TestError> {
     m.status = Status::Deleted;
     m.deleted_at = Some("2026-05-01T00:00:00+00:00".into());
     store.update_memory(&m, None)?;
-    assert!(store.project_chunks("A")?.is_empty());
-    assert!(store.project_chunks_with_history("A")?.is_empty());
+    assert!(store.project_chunks(&["A"])?.is_empty());
+    assert!(store.project_chunks_with_history(&["A"])?.is_empty());
     assert!(store
-        .lexical_search_with_history("A", "\"borrame\"", 5)?
+        .lexical_search_with_history(&["A"], "\"borrame\"", 5)?
         .is_empty());
     assert!(store.list_memories(&ListFilter::default())?.is_empty());
     let trash = store.list_memories(&ListFilter {
@@ -692,7 +694,7 @@ fn trashed_memory_is_hidden_until_restored() -> Result<(), TestError> {
     m.status = Status::Active;
     m.deleted_at = None;
     store.update_memory(&m, None)?;
-    assert_eq!(store.project_chunks("A")?.len(), 1);
+    assert_eq!(store.project_chunks(&["A"])?.len(), 1);
     assert_eq!(store.list_memories(&ListFilter::default())?, vec![m]);
     Ok(())
 }
@@ -730,10 +732,10 @@ fn rejected_flag_round_trips() -> Result<(), TestError> {
     m.rejected = true;
     store.insert_memory(&m, &[(m.content.clone(), emb(4))])?;
     assert!(store.get_memory(&m.id)?.ok_or("missing")?.rejected);
-    assert!(store.project_chunks("A")?[0].rejected);
+    assert!(store.project_chunks(&["A"])?[0].rejected);
     m.rejected = false;
     store.update_memory(&m, None)?;
-    assert!(!store.project_chunks("A")?[0].rejected);
+    assert!(!store.project_chunks(&["A"])?[0].rejected);
     Ok(())
 }
 
@@ -781,5 +783,46 @@ fn opening_purges_trash_older_than_thirty_days() -> Result<(), TestError> {
     let store = Store::open(&dir.path().join("nested").join("memory.db"), "test-hash", 4)?;
     assert!(store.get_memory(&old.id)?.is_none());
     assert!(store.get_memory(&recent.id)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn chunks_and_lexical_search_span_every_project_asked() -> Result<(), TestError> {
+    let (_d, mut store) = temp_store("test-hash", 4)?;
+    let a = memory("A", "alfa compartida", json!({}));
+    let b = memory("B", "beta compartida", json!({}));
+    let g = memory("G", "gamma compartida", json!({}));
+    for m in [&a, &b, &g] {
+        store.insert_memory(m, &[(m.content.clone(), emb(4))])?;
+    }
+    let mut owners: Vec<String> = store
+        .project_chunks(&["A", "G"])?
+        .into_iter()
+        .map(|c| c.memory_id)
+        .collect();
+    owners.sort();
+    let mut expected = vec![a.id.clone(), g.id.clone()];
+    expected.sort();
+    assert_eq!(owners, expected);
+    assert_eq!(store.lexical_search(&["A", "G"], "compartida", 5)?.len(), 2);
+    assert_eq!(store.lexical_search(&["B"], "compartida", 5)?.len(), 1);
+    assert!(store.project_chunks(&[])?.is_empty());
+    assert!(store.lexical_search(&[], "compartida", 5)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn update_moves_a_memory_and_its_chunks_to_another_project() -> Result<(), TestError> {
+    let (_d, mut store) = temp_store("test-hash", 4)?;
+    let m = memory("A", "nota viajera", json!({}));
+    store.insert_memory(&m, &[(m.content.clone(), emb(4))])?;
+    let mut moved = store.get_memory(&m.id)?.ok_or("missing")?;
+    moved.project_id = "G".into();
+    store.update_memory(&moved, None)?;
+    assert_eq!(store.get_memory(&m.id)?.ok_or("missing")?.project_id, "G");
+    assert!(store.project_chunks(&["A"])?.is_empty());
+    assert_eq!(store.project_chunks(&["G"])?.len(), 1);
+    assert!(store.lexical_search(&["A"], "viajera", 5)?.is_empty());
+    assert_eq!(store.lexical_search(&["G"], "viajera", 5)?.len(), 1);
     Ok(())
 }

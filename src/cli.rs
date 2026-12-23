@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
 use crate::domain::error::MemoryError;
-use crate::domain::models::{Kind, Status};
+use crate::domain::models::{Kind, Status, GLOBAL_PROJECT};
 use crate::infrastructure::agents::{configure, restart_note, Agent, RemovalOutcome, SetupOutcome};
 use crate::infrastructure::doctor::{passed, run_checks, Level};
 use crate::infrastructure::hooks::{
@@ -25,7 +25,7 @@ use crate::infrastructure::uninstall::{delete_data, uninstall_agent};
 use crate::mcp::{run_stdio, McpServer};
 use crate::services::context::{cwd_from_hook_input, render_context, CONTEXT_BUDGET};
 use crate::services::memory_service::{MemoryService, NewMemory, SearchFilter, StoreOutcome};
-use crate::services::project::{resolve_project, PROJECT_ENV};
+use crate::services::project::{label_scope, resolve_project, PROJECT_ENV};
 use crate::services::ranking::SearchConfig;
 use crate::services::transfer::{
     export, import, parse_export, ExportFile, EXPORT_FORMAT, EXPORT_VERSION,
@@ -72,6 +72,9 @@ enum Command {
         text: String,
         #[arg(long)]
         project: Option<String>,
+        /// Store it for every project instead of this one
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
         /// Metadata as a JSON object
         #[arg(long)]
         metadata: Option<String>,
@@ -93,6 +96,9 @@ enum Command {
         query: String,
         #[arg(long)]
         project: Option<String>,
+        /// Search only the global memories (a project search already includes them)
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
         #[arg(long, default_value_t = 10)]
         limit: usize,
         /// Only memories of this type
@@ -109,6 +115,9 @@ enum Command {
         /// All projects
         #[arg(long)]
         all: bool,
+        /// Only the global memories
+        #[arg(long, conflicts_with_all = ["project", "all"])]
+        global: bool,
         #[arg(long)]
         kind: Option<String>,
         #[arg(long, default_value_t = 20)]
@@ -182,6 +191,7 @@ pub fn run() -> Result<(), MemoryError> {
         Command::Store {
             text,
             project,
+            global,
             metadata,
             kind,
             force,
@@ -189,7 +199,10 @@ pub fn run() -> Result<(), MemoryError> {
             rejected,
         } => run_store(
             &text,
-            project.as_deref(),
+            Target {
+                project: project.as_deref(),
+                global,
+            },
             metadata.as_deref(),
             kind.as_deref(),
             force,
@@ -199,12 +212,16 @@ pub fn run() -> Result<(), MemoryError> {
         Command::Search {
             query,
             project,
+            global,
             limit,
             kind,
             include_superseded,
         } => run_search(
             &query,
-            project.as_deref(),
+            Target {
+                project: project.as_deref(),
+                global,
+            },
             limit,
             kind.as_deref(),
             include_superseded,
@@ -212,11 +229,15 @@ pub fn run() -> Result<(), MemoryError> {
         Command::List {
             project,
             all,
+            global,
             kind,
             limit,
             status,
         } => run_list(
-            project.as_deref(),
+            Target {
+                project: project.as_deref(),
+                global,
+            },
             all,
             kind.as_deref(),
             limit,
@@ -402,9 +423,34 @@ fn parse_kind(kind: Option<&str>) -> Result<Option<Kind>, MemoryError> {
     kind.map(Kind::parse).transpose()
 }
 
+/// The project a command works on: the global one with `--global`,
+/// otherwise the one given with `--project` or inferred.
+#[derive(Clone, Copy)]
+struct Target<'a> {
+    project: Option<&'a str>,
+    global: bool,
+}
+
+impl Target<'_> {
+    fn resolve(self) -> Result<String, MemoryError> {
+        if self.global {
+            return Ok(GLOBAL_PROJECT.to_string());
+        }
+        let cwd = std::env::current_dir().map_err(io_err)?;
+        resolve_project(self.project, env_project().as_deref(), &cwd)
+    }
+}
+
+/// Memories as JSON, the global ones labelled `scope: "global"`.
+fn memories_json<T: serde::Serialize>(value: &T) -> Result<Value, MemoryError> {
+    let mut json = serde_json::to_value(value).map_err(io_err)?;
+    label_scope(&mut json);
+    Ok(json)
+}
+
 fn run_store(
     text: &str,
-    project: Option<&str>,
+    target: Target<'_>,
     metadata: Option<&str>,
     kind: Option<&str>,
     force: bool,
@@ -418,8 +464,7 @@ fn run_store(
                 .map_err(|e| MemoryError::InvalidInput(format!("metadata no es JSON válido: {e}")))
         })
         .transpose()?;
-    let cwd = std::env::current_dir().map_err(io_err)?;
-    let project = resolve_project(project, env_project().as_deref(), &cwd)?;
+    let project = target.resolve()?;
     let mut service = build_service(&data_dir()?, false)?;
     let outcome = service.store(NewMemory {
         project_id: &project,
@@ -431,7 +476,7 @@ fn run_store(
         rejected,
     })?;
     match outcome {
-        StoreOutcome::Stored(memory) => print_json(&serde_json::to_value(&memory).map_err(io_err)?),
+        StoreOutcome::Stored(memory) => print_json(&memories_json(&memory)?),
         StoreOutcome::Duplicate(duplicate) => {
             println!(
                 "No se guardó: ya existe una memoria muy parecida ({}, similitud {:.2}):",
@@ -445,14 +490,13 @@ fn run_store(
 
 fn run_search(
     query: &str,
-    project: Option<&str>,
+    target: Target<'_>,
     limit: usize,
     kind: Option<&str>,
     include_superseded: bool,
 ) -> Result<(), MemoryError> {
     let kind = parse_kind(kind)?;
-    let cwd = std::env::current_dir().map_err(io_err)?;
-    let project = resolve_project(project, env_project().as_deref(), &cwd)?;
+    let project = target.resolve()?;
     let service = build_service(&data_dir()?, false)?;
     let hits = service.search(
         &project,
@@ -466,7 +510,7 @@ fn run_search(
     )?;
     print_json(&json!({
         "project_id": project,
-        "results": serde_json::to_value(&hits).map_err(io_err)?,
+        "results": memories_json(&hits)?,
     }))
 }
 
@@ -485,7 +529,7 @@ fn first_line_truncated(content: &str) -> String {
 }
 
 fn run_list(
-    project: Option<&str>,
+    target: Target<'_>,
     all: bool,
     kind: Option<&str>,
     limit: usize,
@@ -497,12 +541,7 @@ fn run_list(
         println!("No hay memorias.");
         return Ok(());
     };
-    let project_id = if all {
-        None
-    } else {
-        let cwd = std::env::current_dir().map_err(io_err)?;
-        Some(resolve_project(project, env_project().as_deref(), &cwd)?)
-    };
+    let project_id = if all { None } else { Some(target.resolve()?) };
     let memories = store.list_memories(&ListFilter {
         project_id,
         kind,
@@ -641,13 +680,26 @@ fn context_text(project: Option<&str>) -> Result<String, MemoryError> {
     let Some(store) = Store::open_existing(&db_path(&data_dir()?), Duration::from_secs(1))? else {
         return Ok(String::new());
     };
-    let memories = store.list_memories(&ListFilter {
-        project_id: Some(project_id.clone()),
-        kind: None,
-        limit: None,
-        ..Default::default()
-    })?;
-    Ok(render_context(&project_id, &memories, CONTEXT_BUDGET))
+    let active_of = |project: &str| {
+        store.list_memories(&ListFilter {
+            project_id: Some(project.to_string()),
+            kind: None,
+            limit: None,
+            ..Default::default()
+        })
+    };
+    let memories = active_of(&project_id)?;
+    let global = if project_id == GLOBAL_PROJECT {
+        Vec::new()
+    } else {
+        active_of(GLOBAL_PROJECT)?
+    };
+    Ok(render_context(
+        &project_id,
+        &memories,
+        &global,
+        CONTEXT_BUDGET,
+    ))
 }
 
 /// Never fails and never blocks: errors go to stderr, stdout stays empty, exit code 0.
@@ -772,6 +824,34 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn global_replaces_the_project_in_store_search_and_list() {
+        assert!(matches!(
+            parse(&["store", "texto", "--global"]),
+            Some(Command::Store { global: true, .. })
+        ));
+        assert!(matches!(
+            parse(&["store", "texto"]),
+            Some(Command::Store { global: false, .. })
+        ));
+        assert!(matches!(
+            parse(&["search", "cola", "--global"]),
+            Some(Command::Search { global: true, .. })
+        ));
+        assert!(matches!(
+            parse(&["list", "--global"]),
+            Some(Command::List { global: true, .. })
+        ));
+        for args in [
+            ["store", "texto", "--global", "--project", "x"],
+            ["search", "cola", "--global", "--project", "x"],
+        ] {
+            assert!(parse(&args).is_none(), "{args:?}");
+        }
+        assert!(parse(&["list", "--global", "--project", "x"]).is_none());
+        assert!(parse(&["list", "--global", "--all"]).is_none());
     }
 
     #[test]

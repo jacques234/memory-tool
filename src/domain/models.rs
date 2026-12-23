@@ -2,6 +2,40 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::error::MemoryError;
 
+/// Project id of the memories that apply to every project. `@` keeps it
+/// apart from ordinary repository names.
+pub const GLOBAL_PROJECT: &str = "@global";
+
+/// Where a memory applies: one project, or all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scope {
+    #[default]
+    Project,
+    Global,
+}
+
+impl Scope {
+    pub const ALL: [Scope; 2] = [Scope::Project, Scope::Global];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Scope::Project => "project",
+            Scope::Global => "global",
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Scope, MemoryError> {
+        Scope::ALL
+            .into_iter()
+            .find(|scope| scope.as_str() == text)
+            .ok_or_else(|| {
+                MemoryError::InvalidInput(format!(
+                    "scope inválido \"{text}\": usa project o global"
+                ))
+            })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {

@@ -3,7 +3,7 @@ mod common;
 use chrono::{Duration, Utc};
 use common::{service, service_with, FailingReranker, ScriptedReranker, TestError};
 use memory_tool::domain::error::MemoryError;
-use memory_tool::domain::models::{Kind, Memory, SearchHit, Status};
+use memory_tool::domain::models::{Kind, Memory, SearchHit, Status, GLOBAL_PROJECT};
 use memory_tool::services::memory_service::{
     MemoryChanges, MemoryService, NewMemory, SearchFilter, StoreOutcome,
 };
@@ -877,5 +877,121 @@ fn import_skips_existing_id_and_same_content() -> Result<(), TestError> {
     )?;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].memory, fresh);
+    Ok(())
+}
+
+const PREF: &str = "El usuario prefiere commits convencionales en ingles y sin trailers.";
+
+#[test]
+fn project_search_includes_global_memories() -> Result<(), TestError> {
+    let (_d, mut svc) = service(None)?;
+    let global = put(&mut svc, GLOBAL_PROJECT, PREF, None)?;
+    let local = put(
+        &mut svc,
+        "p",
+        "En este repo los commits pasan por un hook.",
+        None,
+    )?;
+    put(&mut svc, "q", "Los commits de q van firmados.", None)?;
+
+    let hits = find(&svc, "p", "commits", 5, None)?;
+    let mut ids: Vec<&str> = hits.iter().map(|h| h.memory.id.as_str()).collect();
+    ids.sort_unstable();
+    let mut expected = vec![global.id.as_str(), local.id.as_str()];
+    expected.sort_unstable();
+    assert_eq!(ids, expected);
+
+    // Any other project sees the same global memory.
+    let other = find(&svc, "sin-memorias", "commits convencionales", 5, None)?;
+    assert_eq!(other.len(), 1);
+    assert_eq!(other[0].memory.id, global.id);
+    assert_eq!(other[0].memory.project_id, GLOBAL_PROJECT);
+    Ok(())
+}
+
+#[test]
+fn global_search_returns_only_global_memories() -> Result<(), TestError> {
+    let (_d, mut svc) = service(None)?;
+    let global = put(&mut svc, GLOBAL_PROJECT, PREF, None)?;
+    put(
+        &mut svc,
+        "p",
+        "En este repo los commits pasan por un hook.",
+        None,
+    )?;
+    let hits = find(&svc, GLOBAL_PROJECT, "commits", 5, None)?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].memory.id, global.id);
+    Ok(())
+}
+
+#[test]
+fn filters_apply_to_global_memories_too() -> Result<(), TestError> {
+    let (_d, mut svc) = service(None)?;
+    put(&mut svc, GLOBAL_PROJECT, PREF, Some(json!({"tema": "git"})))?;
+    let hits = find(&svc, "p", "commits", 5, Some(json!({"tema": "otro"})))?;
+    assert!(hits.is_empty());
+    let hits = find(&svc, "p", "commits", 5, Some(json!({"tema": "git"})))?;
+    assert_eq!(hits.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_global_memory_is_a_duplicate_in_any_project() -> Result<(), TestError> {
+    let (_d, mut svc) = service(None)?;
+    let global = put(&mut svc, GLOBAL_PROJECT, PREF, None)?;
+    let outcome = svc.store(NewMemory {
+        force: false,
+        ..new_memory("p", PREF, None)
+    })?;
+    match outcome {
+        StoreOutcome::Duplicate(d) => assert_eq!(d.memory.id, global.id),
+        StoreOutcome::Stored(_) => return Err("debía ser un duplicado de la global".into()),
+    }
+    Ok(())
+}
+
+#[test]
+fn update_promotes_a_memory_to_global() -> Result<(), TestError> {
+    let (_d, mut svc) = service(None)?;
+    let m = put(&mut svc, "p", PREF, None)?;
+    assert!(find(&svc, "q", "commits convencionales", 5, None)?.is_empty());
+    let promoted = svc.update(
+        &m.id,
+        MemoryChanges {
+            make_global: true,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(promoted.id, m.id);
+    assert_eq!(promoted.project_id, GLOBAL_PROJECT);
+    assert_eq!(promoted.created_at, m.created_at);
+    let hits = find(&svc, "q", "commits convencionales", 5, None)?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].memory.id, m.id);
+    // It is still found from the project it came from, once.
+    assert_eq!(find(&svc, "p", "commits convencionales", 5, None)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_global_memory_is_replaced_only_by_another_global_one() -> Result<(), TestError> {
+    let (_d, mut svc) = service(None)?;
+    let global = put(&mut svc, GLOBAL_PROJECT, PREF, None)?;
+    let from_project = svc.store(NewMemory {
+        supersedes: Some(&global.id),
+        ..new_memory("p", "Ahora los commits van en espanol.", None)
+    });
+    match from_project {
+        Err(MemoryError::InvalidInput(msg)) => assert!(msg.contains("global"), "{msg}"),
+        other => return Err(format!("debía rechazarse: {other:?}").into()),
+    }
+    let newer = stored(svc.store(NewMemory {
+        supersedes: Some(&global.id),
+        ..new_memory(GLOBAL_PROJECT, "Ahora los commits van en espanol.", None)
+    })?)?;
+    let hits = find(&svc, "p", "commits", 5, None)?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].memory.id, newer.id);
     Ok(())
 }

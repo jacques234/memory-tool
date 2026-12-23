@@ -360,3 +360,52 @@ fn purge_empties_the_trash_and_nothing_else() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn list_global_shows_only_the_global_memories() -> TestResult {
+    use memory_tool::domain::models::{Kind, Memory, GLOBAL_PROJECT};
+    use memory_tool::infrastructure::models::{EMBEDDING_DIMENSION, EMBEDDING_MODEL_ID};
+    use memory_tool::infrastructure::paths::db_path;
+    use memory_tool::infrastructure::store::Store;
+    let home = tempfile::tempdir()?;
+    {
+        let mut store = Store::open(
+            &db_path(home.path()),
+            EMBEDDING_MODEL_ID,
+            EMBEDDING_DIMENSION,
+        )?;
+        let mut v = vec![0.0_f32; EMBEDDING_DIMENSION];
+        v[0] = 1.0;
+        for (project, content) in [("x", "nota del proyecto"), (GLOBAL_PROJECT, "nota global")] {
+            let now = chrono::Utc::now().to_rfc3339();
+            let memory = Memory {
+                id: uuid::Uuid::new_v4().to_string(),
+                project_id: project.into(),
+                kind: Kind::Preference,
+                content: content.to_string(),
+                metadata: json!({}),
+                created_at: now.clone(),
+                updated_at: now,
+                ..Default::default()
+            };
+            store.insert_memory(&memory, &[(content.to_string(), v.clone())])?;
+        }
+    }
+    let global = stdout_of(home.path(), &["list", "--global"])?;
+    assert_eq!(global.lines().count(), 1, "{global}");
+    assert!(global.contains("nota global"));
+
+    let project = stdout_of(home.path(), &["list", "--project", "x"])?;
+    assert_eq!(project.lines().count(), 1, "{project}");
+    assert!(project.contains("nota del proyecto"));
+
+    let all = stdout_of(home.path(), &["list", "--all"])?;
+    assert_eq!(all.lines().count(), 2, "{all}");
+    assert!(all.contains("@global"), "{all}");
+
+    let both = command(home.path())
+        .args(["list", "--global", "--project", "x"])
+        .output()?;
+    assert!(!both.status.success());
+    Ok(())
+}

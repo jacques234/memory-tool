@@ -1,8 +1,26 @@
 use std::path::Path;
 
+use serde_json::{json, Value};
+
 use crate::domain::error::MemoryError;
+use crate::domain::models::{Scope, GLOBAL_PROJECT};
 
 pub const PROJECT_ENV: &str = "MEMORY_TOOL_PROJECT";
+
+/// Adds `"scope": "global"` to every memory in `value` (an object, or objects
+/// nested in arrays and objects) that applies to all projects.
+pub fn label_scope(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(label_scope),
+        Value::Object(map) => {
+            map.values_mut().for_each(label_scope);
+            if map.get("project_id").and_then(Value::as_str) == Some(GLOBAL_PROJECT) {
+                map.insert("scope".into(), json!(Scope::Global.as_str()));
+            }
+        }
+        _ => {}
+    }
+}
 
 pub fn resolve_project(
     explicit: Option<&str>,
@@ -35,6 +53,30 @@ mod tests {
     use std::fs;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn label_scope_marks_only_global_memories() {
+        let mut value = json!({
+            "project_id": "repo",
+            "results": [
+                {"id": "a", "project_id": "repo"},
+                {"id": "b", "project_id": GLOBAL_PROJECT},
+            ],
+            "duplicate_of": {"id": "c", "project_id": GLOBAL_PROJECT},
+        });
+        label_scope(&mut value);
+        assert_eq!(
+            value,
+            json!({
+                "project_id": "repo",
+                "results": [
+                    {"id": "a", "project_id": "repo"},
+                    {"id": "b", "project_id": GLOBAL_PROJECT, "scope": "global"},
+                ],
+                "duplicate_of": {"id": "c", "project_id": GLOBAL_PROJECT, "scope": "global"},
+            })
+        );
+    }
 
     #[test]
     fn explicit_wins() -> TestResult {

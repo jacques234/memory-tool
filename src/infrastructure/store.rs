@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{
-    params, params_from_iter, Connection, OptionalExtension, Transaction, TransactionBehavior,
+    params, params_from_iter, Connection, OptionalExtension, ToSql, Transaction,
+    TransactionBehavior,
 };
 use serde_json::Value;
 
@@ -567,70 +568,85 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// Chunks of the project's active memories.
-    pub fn project_chunks(&self, project_id: &str) -> Result<Vec<ChunkRow>, MemoryError> {
-        self.chunks_of(project_id, false)
+    /// Chunks of the active memories of the given projects.
+    pub fn project_chunks(&self, projects: &[&str]) -> Result<Vec<ChunkRow>, MemoryError> {
+        self.chunks_of(projects, false)
     }
 
-    /// Chunks of the project's active and superseded memories.
+    /// Chunks of the active and superseded memories of the given projects.
     pub fn project_chunks_with_history(
         &self,
-        project_id: &str,
+        projects: &[&str],
     ) -> Result<Vec<ChunkRow>, MemoryError> {
-        self.chunks_of(project_id, true)
+        self.chunks_of(projects, true)
     }
 
     fn chunks_of(
         &self,
-        project_id: &str,
+        projects: &[&str],
         with_history: bool,
     ) -> Result<Vec<ChunkRow>, MemoryError> {
+        if projects.is_empty() {
+            return Ok(Vec::new());
+        }
         let sql = format!(
-            "{CHUNK_SELECT} WHERE c.project_id = ?1 AND {} ORDER BY c.id",
+            "{CHUNK_SELECT} WHERE c.project_id IN ({}) AND {} ORDER BY c.id",
+            placeholders(projects.len()),
             visible(with_history)
         );
         let mut stmt = self.conn.prepare(&sql).map_err(db)?;
-        let rows = stmt.query_map(params![project_id], chunk_row).map_err(db)?;
+        let rows = stmt
+            .query_map(params_from_iter(projects.iter()), chunk_row)
+            .map_err(db)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(db)
     }
 
-    /// Full-text matches among the project's active memories, best first.
+    /// Full-text matches among the active memories of the given projects,
+    /// best first.
     pub fn lexical_search(
         &self,
-        project_id: &str,
+        projects: &[&str],
         match_expr: &str,
         limit: usize,
     ) -> Result<Vec<i64>, MemoryError> {
-        self.lexical(project_id, match_expr, limit, false)
+        self.lexical(projects, match_expr, limit, false)
     }
 
     /// Like `lexical_search`, also over superseded memories.
     pub fn lexical_search_with_history(
         &self,
-        project_id: &str,
+        projects: &[&str],
         match_expr: &str,
         limit: usize,
     ) -> Result<Vec<i64>, MemoryError> {
-        self.lexical(project_id, match_expr, limit, true)
+        self.lexical(projects, match_expr, limit, true)
     }
 
     fn lexical(
         &self,
-        project_id: &str,
+        projects: &[&str],
         match_expr: &str,
         limit: usize,
         with_history: bool,
     ) -> Result<Vec<i64>, MemoryError> {
+        if projects.is_empty() {
+            return Ok(Vec::new());
+        }
         let sql = format!(
             "SELECT c.id FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid \
              JOIN memories m ON m.id = c.memory_id \
-             WHERE chunks_fts MATCH ?1 AND c.project_id = ?2 AND {} \
-             ORDER BY bm25(chunks_fts) ASC LIMIT ?3",
+             WHERE chunks_fts MATCH ? AND c.project_id IN ({}) AND {} \
+             ORDER BY bm25(chunks_fts) ASC LIMIT ?",
+            placeholders(projects.len()),
             visible(with_history)
         );
+        let limit = limit as i64;
+        let mut values: Vec<&dyn ToSql> = vec![&match_expr];
+        values.extend(projects.iter().map(|p| p as &dyn ToSql));
+        values.push(&limit);
         let mut stmt = self.conn.prepare(&sql).map_err(db)?;
         let rows = stmt
-            .query_map(params![match_expr, project_id, limit as i64], |r| r.get(0))
+            .query_map(values.as_slice(), |r| r.get(0))
             .map_err(db)?;
         rows.collect::<Result<Vec<i64>, _>>().map_err(db)
     }
@@ -740,7 +756,8 @@ impl Store {
         let n = tx
             .execute(
                 "UPDATE memories SET kind = ?2, content = ?3, metadata = ?4, updated_at = ?5, \
-                 status = ?6, superseded_by = ?7, rejected = ?8, deleted_at = ?9 WHERE id = ?1",
+                 status = ?6, superseded_by = ?7, rejected = ?8, deleted_at = ?9, \
+                 project_id = ?10 WHERE id = ?1",
                 params![
                     memory.id,
                     memory.kind.as_str(),
@@ -750,7 +767,8 @@ impl Store {
                     memory.status.as_str(),
                     memory.superseded_by,
                     memory.rejected,
-                    memory.deleted_at
+                    memory.deleted_at,
+                    memory.project_id
                 ],
             )
             .map_err(db)?;
@@ -767,6 +785,12 @@ impl Store {
             )
             .map_err(db)?;
             insert_chunks(&tx, memory, chunks)?;
+        } else {
+            tx.execute(
+                "UPDATE chunks SET project_id = ?2 WHERE memory_id = ?1",
+                params![memory.id, memory.project_id],
+            )
+            .map_err(db)?;
         }
         tx.commit().map_err(db)
     }

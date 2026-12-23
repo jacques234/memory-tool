@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
 use crate::domain::error::MemoryError;
-use crate::domain::models::{Kind, Memory, SearchHit, Status};
+use crate::domain::models::{Kind, Memory, SearchHit, Status, GLOBAL_PROJECT};
 use crate::domain::ports::{Embedder, Reranker};
 use crate::infrastructure::store::{ChunkRow, Store};
 use crate::services::chunking::split_into_chunks;
@@ -48,6 +48,8 @@ pub struct MemoryChanges {
     pub rejected: Option<bool>,
     /// Bring the memory back from the trash, or make a superseded one active.
     pub restore: bool,
+    /// Move the memory out of its project so that it applies to all of them.
+    pub make_global: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -69,6 +71,16 @@ fn age_days(timestamp: &str, now: DateTime<Utc>) -> f64 {
     DateTime::parse_from_rfc3339(timestamp)
         .map(|t| (now - t.with_timezone(&Utc)).num_seconds() as f64 / 86_400.0)
         .unwrap_or(0.0)
+}
+
+/// The projects whose memories are visible from `project_id`: itself and the
+/// global ones.
+fn visible_projects(project_id: &str) -> Vec<&str> {
+    if project_id == GLOBAL_PROJECT {
+        vec![GLOBAL_PROJECT]
+    } else {
+        vec![project_id, GLOBAL_PROJECT]
+    }
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -154,6 +166,12 @@ impl MemoryService {
     /// Full id of the memory a new one may replace: active and in `project_id`.
     fn replaceable(&self, id: &str, project_id: &str) -> Result<String, MemoryError> {
         let old = self.get(id)?;
+        if old.project_id != project_id && old.project_id == GLOBAL_PROJECT {
+            return Err(MemoryError::InvalidInput(format!(
+                "la memoria {} es global: para reemplazarla guarda la nueva con scope global",
+                old.id
+            )));
+        }
         if old.project_id != project_id {
             return Err(MemoryError::InvalidInput(format!(
                 "la memoria {} es del proyecto \"{}\", no de \"{project_id}\"",
@@ -174,10 +192,12 @@ impl MemoryService {
         let edits = changes.content.is_some()
             || changes.kind.is_some()
             || changes.metadata.is_some()
-            || changes.rejected.is_some();
+            || changes.rejected.is_some()
+            || changes.make_global;
         if !edits && !changes.restore {
             return Err(MemoryError::InvalidInput(
-                "indica al menos un cambio: content, kind, metadata, rejected o restore".into(),
+                "indica al menos un cambio: content, kind, metadata, rejected, restore o scope"
+                    .into(),
             ));
         }
         if changes
@@ -219,6 +239,9 @@ impl MemoryService {
         if let Some(rejected) = changes.rejected {
             memory.rejected = rejected;
         }
+        if changes.make_global {
+            memory.project_id = GLOBAL_PROJECT.to_string();
+        }
         if edits {
             memory.updated_at = Utc::now().to_rfc3339();
         }
@@ -252,8 +275,8 @@ impl MemoryService {
         Ok(texts.into_iter().zip(embeddings).collect())
     }
 
-    /// The most similar active memory of the project, if it reaches the
-    /// threshold; `except` (the memory being replaced) is not considered.
+    /// The most similar active memory visible from the project (its own and
+    /// the global ones), if it reaches the threshold; `except` (the memory being replaced) is not considered.
     /// Similarity of a memory is the best dot product over (new chunk, chunk) pairs.
     fn find_duplicate(
         &self,
@@ -262,7 +285,7 @@ impl MemoryService {
         except: Option<&str>,
     ) -> Result<Option<DuplicateOf>, MemoryError> {
         let mut best: Option<(String, f32)> = None;
-        for row in self.store.project_chunks(project_id)? {
+        for row in self.store.project_chunks(&visible_projects(project_id))? {
             if except == Some(row.memory_id.as_str()) {
                 continue;
             }
@@ -313,10 +336,11 @@ impl MemoryService {
         let query_vec = self.embedder.embed_query(query)?;
 
         let with_history = filter.include_superseded;
+        let projects = visible_projects(project_id);
         let rows = if with_history {
-            self.store.project_chunks_with_history(project_id)?
+            self.store.project_chunks_with_history(&projects)?
         } else {
-            self.store.project_chunks(project_id)?
+            self.store.project_chunks(&projects)?
         };
         let chunks: HashMap<i64, ChunkRow> = rows
             .into_iter()
@@ -347,14 +371,11 @@ impl MemoryService {
         let lexical_ids: Vec<i64> = match fts_match_expression(&clean_lexical_query(query)) {
             Some(expr) => {
                 let ids = if with_history {
-                    self.store.lexical_search_with_history(
-                        project_id,
-                        &expr,
-                        CANDIDATES_PER_LIST,
-                    )?
+                    self.store
+                        .lexical_search_with_history(&projects, &expr, CANDIDATES_PER_LIST)?
                 } else {
                     self.store
-                        .lexical_search(project_id, &expr, CANDIDATES_PER_LIST)?
+                        .lexical_search(&projects, &expr, CANDIDATES_PER_LIST)?
                 };
                 ids.into_iter()
                     .filter(|id| chunks.contains_key(id))

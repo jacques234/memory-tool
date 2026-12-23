@@ -1,9 +1,9 @@
 use crate::domain::error::MemoryError;
-use crate::domain::models::Kind;
+use crate::domain::models::{Kind, Scope, GLOBAL_PROJECT};
 use crate::services::memory_service::{
     MemoryChanges, MemoryService, NewMemory, SearchFilter, StoreOutcome,
 };
-use crate::services::project::resolve_project;
+use crate::services::project::{label_scope, resolve_project};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -12,9 +12,15 @@ const DEFAULT_LIMIT: usize = 10;
 const DUPLICATE_PREVIEW_CHARS: usize = 300;
 const DUPLICATE_HINT: &str = "Ya existe una memoria muy parecida. Si el hecho cambió, vuelve a guardar con supersedes y ese id para reemplazarla; si solo corriges el texto, usa memory_update; si es distinta, vuelve a llamar con force: true.";
 
-const STORE_DESCRIPTION: &str = "Store a piece of long-term memory for a project. The text is embedded locally and saved so it can be recalled later with memory_search. Choose a kind (default project):\n- project: General project facts (structure, delivery status).\n- decision: Design or architecture decisions and their reason.\n- gotcha: Traps: odd errors, order that matters, missing variables.\n- command: Commands to build, test or run.\n- preference: The user's preferences for this project.\nWhen a fact changed, store the new one with supersedes set to the id of the old memory: the old one is kept as history and stops showing up. If the result has stored: false, a very similar memory already exists: store again with supersedes set to the returned duplicate_of.id if the fact changed, call memory_update with that id if you are only fixing its text, or store again with force: true if it is a different memory.";
+const STORE_DESCRIPTION: &str = "Store a piece of long-term memory for a project. The text is embedded locally and saved so it can be recalled later with memory_search. Choose a kind (default project):\n- project: General project facts (structure, delivery status).\n- decision: Design or architecture decisions and their reason.\n- gotcha: Traps: odd errors, order that matters, missing variables.\n- command: Commands to build, test or run.\n- preference: The user's preferences for this project.\nA memory belongs to one project. Pass scope: \"global\" only for what holds in every repository (the user's own preferences and conventions, facts about their machine): global memories are returned by memory_search in every project.\nWhen a fact changed, store the new one with supersedes set to the id of the old memory: the old one is kept as history and stops showing up. If the result has stored: false, a very similar memory already exists: store again with supersedes set to the returned duplicate_of.id if the fact changed, call memory_update with that id if you are only fixing its text, or store again with force: true if it is a different memory.";
 
 const ID_DESCRIPTION_SUFFIX: &str = " Its first 8 characters are enough.";
+
+const SCOPE_STORE_DESCRIPTION: &str = "project (default) stores the memory for this project only. global stores it for every project, and project_id is ignored: use it only for what holds in any repository.";
+
+const SCOPE_SEARCH_DESCRIPTION: &str = "project (default) searches this project's memories together with the global ones. global searches only the global ones, and project_id is ignored.";
+
+const SCOPE_UPDATE_DESCRIPTION: &str = "Pass global to move a project memory out of its project so that it applies to every project. A global memory cannot be moved back.";
 
 const PROJECT_ID_DESCRIPTION: &str = "Repository or project name. Always pass it; if omitted it is inferred from the git repository the server runs in, and the call fails if that is not possible.";
 
@@ -32,6 +38,7 @@ struct StoreArguments {
     metadata: Option<Value>,
     supersedes: Option<String>,
     rejected: Option<bool>,
+    scope: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -42,6 +49,7 @@ struct SearchArguments {
     kind: Option<String>,
     metadata: Option<Value>,
     include_superseded: Option<bool>,
+    scope: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -58,6 +66,7 @@ struct UpdateArguments {
     metadata: Option<Value>,
     rejected: Option<bool>,
     restore: Option<bool>,
+    scope: Option<String>,
 }
 
 /// Tool definitions returned by `tools/list`.
@@ -99,7 +108,8 @@ pub fn definitions() -> Value {
                         "type": "boolean",
                         "default": false,
                         "description": "Set to true when the memory records an alternative that was considered and turned down (what not to do). Search returns such memories labelled and after the accepted ones."
-                    }
+                    },
+                    "scope": scope_schema(&Scope::ALL, SCOPE_STORE_DESCRIPTION)
                 },
                 "required": ["content"]
             }
@@ -107,7 +117,7 @@ pub fn definitions() -> Value {
         {
             "name": "memory_search",
             "title": "Search memory",
-            "description": "Semantic and keyword search over a project's stored memories. Returns the most relevant memories first. Only active memories are searched; results with rejected: true are alternatives that were turned down.",
+            "description": "Semantic and keyword search over a project's stored memories and the global ones, which apply to every project and come labelled scope: global. Returns the most relevant memories first. Only active memories are searched; results with rejected: true are alternatives that were turned down.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -136,7 +146,8 @@ pub fn definitions() -> Value {
                         "type": "boolean",
                         "default": false,
                         "description": "Also return memories that were replaced by a newer one (status: superseded, with superseded_by). Use it to see how a fact changed over time."
-                    }
+                    },
+                    "scope": scope_schema(&Scope::ALL, SCOPE_SEARCH_DESCRIPTION)
                 },
                 "required": ["query"]
             }
@@ -165,7 +176,7 @@ pub fn definitions() -> Value {
         {
             "name": "memory_update",
             "title": "Update memory",
-            "description": "Edit an existing memory by id: fix its text, kind or metadata, flag it as rejected, or restore it. When the fact itself changed, use memory_store with supersedes so the old version is kept as history.",
+            "description": "Edit an existing memory by id: fix its text, kind or metadata, flag it as rejected, restore it, or make it global. When the fact itself changed, use memory_store with supersedes so the old version is kept as history.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -192,7 +203,8 @@ pub fn definitions() -> Value {
                         "type": "boolean",
                         "default": false,
                         "description": "Bring the memory back from the trash, or make a superseded memory active again."
-                    }
+                    },
+                    "scope": scope_schema(&[Scope::Global], SCOPE_UPDATE_DESCRIPTION)
                 },
                 "required": ["id"]
             }
@@ -212,7 +224,8 @@ pub fn call(
         "memory_store" => {
             let args: StoreArguments = parse_arguments(name, arguments)?;
             run(service, |service| {
-                let project = project_of(context, args.project_id.as_deref())?;
+                let project =
+                    project_of(context, args.project_id.as_deref(), args.scope.as_deref())?;
                 let kind = parse_kind(args.kind.as_deref())?.unwrap_or(Kind::Project);
                 let outcome = service.store(NewMemory {
                     project_id: &project,
@@ -232,23 +245,25 @@ pub fn call(
                         }
                         Ok(body)
                     }
-                    StoreOutcome::Duplicate(duplicate) => Ok(json!({
+                    StoreOutcome::Duplicate(duplicate) => Ok(labelled(json!({
                         "stored": false,
                         "duplicate_of": {
                             "id": duplicate.memory.id,
+                            "project_id": duplicate.memory.project_id,
                             "kind": duplicate.memory.kind,
                             "content": duplicate.memory.content.chars().take(DUPLICATE_PREVIEW_CHARS).collect::<String>(),
                             "similarity": duplicate.similarity,
                         },
                         "hint": DUPLICATE_HINT,
-                    })),
+                    }))),
                 }
             })
         }
         "memory_search" => {
             let args: SearchArguments = parse_arguments(name, arguments)?;
             run(service, |service| {
-                let project = project_of(context, args.project_id.as_deref())?;
+                let project =
+                    project_of(context, args.project_id.as_deref(), args.scope.as_deref())?;
                 let limit = match args.limit {
                     None => DEFAULT_LIMIT,
                     Some(limit) => usize::try_from(limit)
@@ -282,6 +297,17 @@ pub fn call(
             let args: UpdateArguments = parse_arguments(name, arguments)?;
             run(service, |service| {
                 let kind = parse_kind(args.kind.as_deref())?;
+                let make_global = match args.scope.as_deref().map(Scope::parse).transpose()? {
+                    Some(Scope::Global) => true,
+                    Some(Scope::Project) => {
+                        return Err(MemoryError::InvalidInput(
+                            "memory_update solo acepta scope global: una memoria global no \
+                             vuelve a un proyecto; bórrala y guárdala en el proyecto"
+                                .into(),
+                        ))
+                    }
+                    None => false,
+                };
                 let memory = service.update(
                     &args.id,
                     MemoryChanges {
@@ -290,6 +316,7 @@ pub fn call(
                         metadata: args.metadata,
                         rejected: args.rejected,
                         restore: args.restore.unwrap_or(false),
+                        make_global,
                     },
                 )?;
                 to_json(&memory)
@@ -311,6 +338,14 @@ fn kind_schema(description: &str) -> Value {
     })
 }
 
+fn scope_schema(allowed: &[Scope], description: &str) -> Value {
+    json!({
+        "type": "string",
+        "enum": allowed.iter().map(|scope| scope.as_str()).collect::<Vec<_>>(),
+        "description": description
+    })
+}
+
 fn parse_kind(kind: Option<&str>) -> Result<Option<Kind>, MemoryError> {
     kind.map(Kind::parse).transpose()
 }
@@ -325,12 +360,29 @@ fn run(
     }
 }
 
-fn project_of(context: &Context<'_>, explicit: Option<&str>) -> Result<String, MemoryError> {
-    resolve_project(explicit, context.env_project, context.cwd)
+/// The project a call works on: the global one with `scope: "global"`,
+/// otherwise the one given or inferred.
+fn project_of(
+    context: &Context<'_>,
+    explicit: Option<&str>,
+    scope: Option<&str>,
+) -> Result<String, MemoryError> {
+    match scope.map(Scope::parse).transpose()?.unwrap_or_default() {
+        Scope::Global => Ok(GLOBAL_PROJECT.to_string()),
+        Scope::Project => resolve_project(explicit, context.env_project, context.cwd),
+    }
 }
 
+/// Memories as JSON, the global ones labelled `scope: "global"`.
 fn to_json<T: serde::Serialize>(value: &T) -> Result<Value, MemoryError> {
-    serde_json::to_value(value).map_err(|error| MemoryError::Storage(error.to_string()))
+    serde_json::to_value(value)
+        .map(labelled)
+        .map_err(|error| MemoryError::Storage(error.to_string()))
+}
+
+fn labelled(mut value: Value) -> Value {
+    label_scope(&mut value);
+    value
 }
 
 fn parse_arguments<T: for<'de> Deserialize<'de>>(
