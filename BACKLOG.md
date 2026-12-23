@@ -1,6 +1,6 @@
-# Backlog: Vector Memory Agent API
+# Backlog: memory-tool
 
-> Estado actual: rama `main`. Slice 10 (ciclo de vida de las memorias) completado; los slices 0-8 corresponden a la pila Docker anterior (etiqueta `v0.1-docker`).
+> Estado actual: rama `main`. Slice 11 (publicación y primera impresión) completado; los slices 0-8 corresponden a la pila Docker anterior, sustituida en el slice 9.
 
 ## Slice 0: Infraestructura y Entorno
 
@@ -79,3 +79,11 @@
 - [x] CLI `list`, `export` e `import` (formato `memory-tool-export` v1, sin embeddings).
 - [x] `memory-tool context` y `setup` instala el hook `SessionStart` y las instrucciones en Claude Code y Codex; en Kiro Crew imprime los pasos del panel y crea el steering si no existe.
 - [x] `doctor` informa del hook y de las instrucciones por agente; README y documentación al día.
+
+## Slice 11: Publicación y primera impresión
+
+- [x] Compilar Linux en `ubuntu-24.04` (el onnxruntime precompilado exige glibc 2.38) y publicar la release `v0.1.1` para Windows x64 y Linux x64. macOS queda fuera: los runners de GitHub no tomaban el job.
+- [x] CI (`.github/workflows/ci.yml`): `fmt`, `clippy` y tests en Linux y Windows en cada push a `main` y en cada pull request.
+- [x] Tests de hooks portables a Unix (los ejecutables falsos necesitan permiso de ejecución).
+- [x] README principal en inglés (`README.md`) con la versión en español en `README.es.md`.
+- [x] Metadatos del paquete en `Cargo.toml` (`license`, `readme`, `keywords`, `categories`).

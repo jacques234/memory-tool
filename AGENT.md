@@ -33,4 +33,4 @@ Objetivo: un único binario `memory-tool` que da memoria vectorial de largo plaz
 
 ## Estado actual
 
-Rama activa `main`. Slice 10 (ciclo de vida de las memorias) completado; ver `BACKLOG.md`.
+Rama activa `main`. Slice 11 (publicación y primera impresión) completado; ver `BACKLOG.md`. El README principal está en inglés (`README.md`) y se mantiene a la par de `README.es.md`.
