@@ -21,6 +21,17 @@ pub enum SetupOutcome {
     Configured(String),
 }
 
+/// Resultado de un paso de `uninstall`; el texto es el mensaje para el usuario.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RemovalOutcome {
+    Removed(String),
+    NotPresent(String),
+    /// Existe pero no es de `setup` (o fue editado): no se toca.
+    LeftAlone(String),
+    /// No se puede quitar desde fuera: pasos para hacerlo a mano.
+    ManualSteps(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentStatus {
     Configured,
@@ -98,6 +109,58 @@ pub fn merge_codex_config(existing: Option<&str>, exe: &Path) -> Result<String, 
     entry["args"] = value(args);
     servers.insert(SERVER_NAME, Item::Table(entry));
     Ok(doc.to_string())
+}
+
+fn remove_json_config(existing: &str, label: &str) -> Result<Option<String>, MemoryError> {
+    if existing.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut root = serde_json::from_str::<Value>(existing)
+        .map_err(|e| cfg_err(format!("el JSON de {label} no se puede leer: {e}")))?;
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| cfg_err(format!("el JSON de {label} no es un objeto")))?;
+    let Some(servers) = obj.get_mut("mcpServers") else {
+        return Ok(None);
+    };
+    let servers = servers
+        .as_object_mut()
+        .ok_or_else(|| cfg_err(format!("\"mcpServers\" de {label} no es un objeto")))?;
+    // `shift_remove` conserva el orden de las demás entradas.
+    if servers.shift_remove(SERVER_NAME).is_none() {
+        return Ok(None);
+    }
+    serde_json::to_string_pretty(&root)
+        .map(|s| Some(s + "\n"))
+        .map_err(|e| cfg_err(e.to_string()))
+}
+
+/// Quita `mcpServers.memory-tool`; `None` si no estaba. Las demás entradas no cambian.
+pub fn remove_kiro_config(existing: &str) -> Result<Option<String>, MemoryError> {
+    remove_json_config(existing, "Kiro")
+}
+
+/// Quita `mcpServers.memory-tool` (ámbito de usuario); `None` si no estaba.
+pub fn remove_claude_config(existing: &str) -> Result<Option<String>, MemoryError> {
+    remove_json_config(existing, "Claude Code")
+}
+
+/// Quita `[mcp_servers.memory-tool]`; `None` si no estaba. Conserva comentarios y tablas.
+pub fn remove_codex_config(existing: &str) -> Result<Option<String>, MemoryError> {
+    use toml_edit::DocumentMut;
+    let mut doc: DocumentMut = existing
+        .parse()
+        .map_err(|e| cfg_err(format!("el TOML de Codex no se puede leer: {e}")))?;
+    let Some(servers) = doc.get_mut("mcp_servers") else {
+        return Ok(None);
+    };
+    let servers = servers
+        .as_table_like_mut()
+        .ok_or_else(|| cfg_err("\"mcp_servers\" de Codex no es una tabla"))?;
+    if servers.remove(SERVER_NAME).is_none() {
+        return Ok(None);
+    }
+    Ok(Some(doc.to_string()))
 }
 
 pub(crate) fn read_optional(path: &Path) -> Result<Option<String>, MemoryError> {
@@ -298,6 +361,64 @@ pub fn configure_with(
             }
             None => merge_file(&claude_path(home), exe, merge_claude_config),
         },
+    }
+}
+
+/// Quita el servidor MCP de `agent`, con el `PATH` en el que buscar `claude` y
+/// `codex`. El archivo del agente se interpreta siempre antes: si no se puede
+/// leer, no se toca ni se llama a la CLI. Con la CLI disponible la entrada la
+/// quita ella (igual que `setup` la añadió); si no, se edita el archivo.
+pub fn unconfigure_with(
+    agent: Agent,
+    home: &Path,
+    path_var: &OsStr,
+) -> Result<RemovalOutcome, MemoryError> {
+    type Remove = fn(&str) -> Result<Option<String>, MemoryError>;
+    let (path, remove, cli): (PathBuf, Remove, Option<(&str, &[&str])>) = match agent {
+        Agent::Kiro => (kiro_path(home), remove_kiro_config, None),
+        Agent::Codex => (
+            codex_path(home),
+            remove_codex_config,
+            Some(("codex", &["mcp", "remove", SERVER_NAME])),
+        ),
+        Agent::ClaudeCode => (
+            claude_path(home),
+            remove_claude_config,
+            Some(("claude", &["mcp", "remove", SERVER_NAME, "--scope", "user"])),
+        ),
+    };
+    let existing = read_optional(&path)?;
+    let updated = match existing.as_deref() {
+        Some(text) => remove(text)?,
+        None => None,
+    };
+    let not_present =
+        || RemovalOutcome::NotPresent(format!("servidor MCP: no estaba en {}", path.display()));
+    if let Some((name, args)) = cli {
+        if let Some(tool) = locate(name, path_var) {
+            let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+            return match (run_tool(&tool, &args), updated.is_some()) {
+                (Ok(()), _) => Ok(RemovalOutcome::Removed(format!(
+                    "servidor MCP quitado con \"{name} mcp remove\""
+                ))),
+                (Err(detail), true) => Err(cfg_err(format!(
+                    "{} no pudo quitar el servidor: {detail}",
+                    tool.display()
+                ))),
+                // El archivo no tiene la entrada y la CLI tampoco la encontró.
+                (Err(_), false) => Ok(not_present()),
+            };
+        }
+    }
+    match updated {
+        Some(text) => {
+            write_with_backup(&path, existing.as_deref(), &text)?;
+            Ok(RemovalOutcome::Removed(format!(
+                "servidor MCP quitado de {}",
+                path.display()
+            )))
+        }
+        None => Ok(not_present()),
     }
 }
 

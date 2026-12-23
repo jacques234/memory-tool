@@ -1,7 +1,9 @@
 //! Hook de inicio de sesión e instrucciones gestionadas para cada agente.
 
 use crate::domain::error::MemoryError;
-use crate::infrastructure::agents::{find_on_path, read_optional, write_with_backup, Agent};
+use crate::infrastructure::agents::{
+    find_on_path, read_optional, write_with_backup, Agent, RemovalOutcome,
+};
 use serde_json::{json, Map, Value};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -151,6 +153,63 @@ pub fn merge_claude_hook(existing: Option<&str>, command: &str) -> Result<String
         .map_err(|e| cfg_err(e.to_string()))
 }
 
+/// Quita de `hooks.SessionStart` los hooks de memory-tool; `None` si no había.
+/// Un grupo que se queda sin hooks se va con ellos, y también `SessionStart` y
+/// `hooks` si quedan vacíos. Los demás hooks no cambian.
+pub fn remove_claude_hook(existing: &str) -> Result<Option<String>, MemoryError> {
+    let label = "settings.json de Claude Code";
+    if existing.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut root = serde_json::from_str::<Value>(existing)
+        .map_err(|e| cfg_err(format!("el JSON de {label} no se puede leer: {e}")))?;
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| cfg_err(format!("el JSON de {label} no es un objeto")))?;
+    let Some(hooks) = obj.get_mut("hooks") else {
+        return Ok(None);
+    };
+    let hooks = hooks
+        .as_object_mut()
+        .ok_or_else(|| cfg_err("\"hooks\" de Claude Code no es un objeto"))?;
+    let Some(groups) = hooks.get_mut("SessionStart") else {
+        return Ok(None);
+    };
+    let groups = groups
+        .as_array_mut()
+        .ok_or_else(|| cfg_err("\"hooks.SessionStart\" de Claude Code no es una lista"))?;
+    let mut removed = false;
+    groups.retain_mut(|group| {
+        let Some(list) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+            return true;
+        };
+        let before = list.len();
+        list.retain(|hook| {
+            !hook
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(is_memory_tool_hook)
+        });
+        if list.len() == before {
+            return true;
+        }
+        removed = true;
+        !list.is_empty()
+    });
+    if !removed {
+        return Ok(None);
+    }
+    if groups.is_empty() {
+        hooks.shift_remove("SessionStart");
+    }
+    if hooks.is_empty() {
+        obj.shift_remove("hooks");
+    }
+    serde_json::to_string_pretty(&root)
+        .map(|s| Some(s + "\n"))
+        .map_err(|e| cfg_err(e.to_string()))
+}
+
 fn json_commands(value: &Value, out: &mut Vec<String>) {
     match value {
         Value::String(s) => out.push(s.clone()),
@@ -215,6 +274,69 @@ pub fn merge_codex_hook(existing: Option<&str>, command: &str) -> Result<String,
     Ok(doc.to_string())
 }
 
+/// Quita de `[[hooks.SessionStart]]` los hooks de memory-tool; `None` si no
+/// había. Un grupo que se queda sin hooks se va con ellos. Conserva comentarios
+/// y el resto de tablas.
+pub fn remove_codex_hook(existing: &str) -> Result<Option<String>, MemoryError> {
+    use toml_edit::{DocumentMut, Item};
+    let mut doc: DocumentMut = existing
+        .parse()
+        .map_err(|e| cfg_err(format!("el TOML de Codex no se puede leer: {e}")))?;
+    let Some(hooks) = doc.get_mut("hooks") else {
+        return Ok(None);
+    };
+    let hooks = hooks
+        .as_table_mut()
+        .ok_or_else(|| cfg_err("\"hooks\" de Codex no es una tabla"))?;
+    let Some(groups) = hooks.get_mut("SessionStart") else {
+        return Ok(None);
+    };
+    let groups = groups
+        .as_array_of_tables_mut()
+        .ok_or_else(|| cfg_err("\"hooks.SessionStart\" de Codex no es una lista de tablas"))?;
+    let mut removed = false;
+    let mut g = 0;
+    while g < groups.len() {
+        let mut drop_group = false;
+        if let Some(list) = groups
+            .get_mut(g)
+            .and_then(|group| group.get_mut("hooks"))
+            .and_then(Item::as_array_of_tables_mut)
+        {
+            let before = list.len();
+            let mut h = 0;
+            while h < list.len() {
+                let is_ours = list
+                    .get(h)
+                    .and_then(|hook| hook.get("command"))
+                    .and_then(Item::as_str)
+                    .is_some_and(is_memory_tool_hook);
+                if is_ours {
+                    list.remove(h);
+                } else {
+                    h += 1;
+                }
+            }
+            if list.len() != before {
+                removed = true;
+                drop_group = list.is_empty();
+            }
+        }
+        if drop_group {
+            groups.remove(g);
+        } else {
+            g += 1;
+        }
+    }
+    if !removed {
+        return Ok(None);
+    }
+    if groups.is_empty() {
+        hooks.remove("SessionStart");
+    }
+    Ok(Some(doc.to_string()))
+}
+
 fn codex_commands(text: &str) -> Result<Vec<String>, String> {
     let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
     let mut out = Vec::new();
@@ -241,27 +363,43 @@ fn codex_commands(text: &str) -> Result<Vec<String>, String> {
 
 // --- Bloque gestionado -----------------------------------------------------
 
+/// Posición del bloque gestionado (marcadores incluidos), o `None` si no hay.
+/// Falla si los marcadores están incompletos, repetidos o en orden inverso.
+fn managed_block_range(text: &str, command: &str) -> Result<Option<(usize, usize)>, MemoryError> {
+    let starts = text.matches(BLOCK_START).count();
+    let ends = text.matches(BLOCK_END).count();
+    if starts != ends || starts > 1 {
+        return Err(cfg_err(format!(
+            "los marcadores de memory-tool están incompletos o repetidos; arréglalo a mano \
+             (deja un solo par de marcadores o bórralos) y vuelve a ejecutar {command}"
+        )));
+    }
+    let (Some(start), Some(end)) = (text.find(BLOCK_START), text.find(BLOCK_END)) else {
+        return Ok(None);
+    };
+    if end < start {
+        return Err(cfg_err(format!(
+            "los marcadores de memory-tool están en orden inverso; arréglalo a mano \
+             y vuelve a ejecutar {command}"
+        )));
+    }
+    Ok(Some((start, end + BLOCK_END.len())))
+}
+
+/// Texto que sigue al bloque, sin el salto de línea que lo cierra.
+fn after_block(text: &str, end: usize) -> &str {
+    let rest = &text[end..];
+    rest.strip_prefix("\r\n")
+        .or_else(|| rest.strip_prefix('\n'))
+        .unwrap_or(rest)
+}
+
 pub fn upsert_managed_block(existing: Option<&str>, body: &str) -> Result<String, MemoryError> {
     let block = format!("{BLOCK_START}\n{body}\n{BLOCK_END}\n");
     let Some(text) = existing.filter(|t| !t.is_empty()) else {
         return Ok(block);
     };
-    let starts = text.matches(BLOCK_START).count();
-    let ends = text.matches(BLOCK_END).count();
-    if starts != ends || starts > 1 {
-        return Err(cfg_err(
-            "los marcadores de memory-tool están incompletos o repetidos; arréglalo a mano \
-             (deja un solo par de marcadores o bórralos) y vuelve a ejecutar setup",
-        ));
-    }
-    if let (Some(start), Some(end)) = (text.find(BLOCK_START), text.find(BLOCK_END)) {
-        if end < start {
-            return Err(cfg_err(
-                "los marcadores de memory-tool están en orden inverso; arréglalo a mano \
-                 y vuelve a ejecutar setup",
-            ));
-        }
-        let end = end + BLOCK_END.len();
+    if let Some((start, end)) = managed_block_range(text, "setup")? {
         let after = text[end..].strip_prefix('\n').unwrap_or(&text[end..]);
         return Ok(format!("{}{block}{after}", &text[..start]));
     }
@@ -272,6 +410,26 @@ pub fn upsert_managed_block(existing: Option<&str>, body: &str) -> Result<String
     out.push('\n');
     out.push_str(&block);
     Ok(out)
+}
+
+/// Quita el bloque gestionado; `None` si no hay. El texto del usuario queda
+/// igual; si el bloque cerraba el archivo, se va también la línea en blanco
+/// con la que `setup` lo separó.
+pub fn remove_managed_block(existing: &str) -> Result<Option<String>, MemoryError> {
+    let Some((start, end)) = managed_block_range(existing, "uninstall")? else {
+        return Ok(None);
+    };
+    let before = &existing[..start];
+    let after = after_block(existing, end);
+    if !after.is_empty() {
+        return Ok(Some(format!("{before}{after}")));
+    }
+    let before = before
+        .strip_suffix("\r\n\r\n")
+        .map(|b| format!("{b}\r\n"))
+        .or_else(|| before.strip_suffix("\n\n").map(|b| format!("{b}\n")))
+        .unwrap_or_else(|| before.to_string());
+    Ok(Some(before))
 }
 
 // --- Rutas -----------------------------------------------------------------
@@ -366,6 +524,104 @@ pub fn install_instructions(agent: Agent, home: &Path) -> Result<InstructionOutc
     )))
 }
 
+// --- Desinstalación --------------------------------------------------------
+
+fn kiro_crew_has_hook(home: &Path) -> bool {
+    let mut commands = Vec::new();
+    for path in crew_files(home) {
+        let Ok(Some(text)) = read_optional(&path) else {
+            continue;
+        };
+        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+            json_commands(&v, &mut commands);
+        }
+    }
+    commands.iter().any(|c| is_memory_tool_hook(c))
+}
+
+pub fn kiro_manual_removal() -> String {
+    "Kiro Crew no permite quitar el hook desde fuera. Bórralo en el panel de Crew:\n  \
+     Agent Capabilities → Hooks → el hook AgentSpawn que ejecuta \"memory-tool context\"."
+        .to_string()
+}
+
+/// Quita el hook de inicio de `agent`. No toca los demás hooks y no escribe
+/// nada si el archivo no se puede interpretar.
+pub fn uninstall_session_hook(agent: Agent, home: &Path) -> Result<RemovalOutcome, MemoryError> {
+    let Some(path) = hook_file(agent, home) else {
+        return Ok(if kiro_crew_has_hook(home) {
+            RemovalOutcome::ManualSteps(kiro_manual_removal())
+        } else {
+            RemovalOutcome::NotPresent(
+                "hook de inicio: no se encontró en Kiro Crew; si lo creaste, bórralo en el \
+                 panel (Agent Capabilities → Hooks)"
+                    .into(),
+            )
+        });
+    };
+    let existing = read_optional(&path)?;
+    let updated = match (existing.as_deref(), agent) {
+        (None, _) => None,
+        (Some(text), Agent::Codex) => remove_codex_hook(text)?,
+        (Some(text), _) => remove_claude_hook(text)?,
+    };
+    let Some(updated) = updated else {
+        return Ok(RemovalOutcome::NotPresent(format!(
+            "hook de inicio: no estaba en {}",
+            path.display()
+        )));
+    };
+    write_with_backup(&path, existing.as_deref(), &updated)?;
+    Ok(RemovalOutcome::Removed(format!(
+        "hook de inicio quitado de {}",
+        path.display()
+    )))
+}
+
+fn remove_file(path: &Path) -> Result<(), MemoryError> {
+    std::fs::remove_file(path).map_err(|e| cfg_err(format!("{}: {e}", path.display())))
+}
+
+/// Quita las instrucciones de `agent`: el bloque gestionado (y el archivo, si
+/// no queda nada más) o, en Kiro, el steering solo si sigue como lo creó `setup`.
+pub fn uninstall_instructions(agent: Agent, home: &Path) -> Result<RemovalOutcome, MemoryError> {
+    let path = instructions_file(agent, home);
+    let not_present =
+        || RemovalOutcome::NotPresent(format!("instrucciones: no estaban en {}", path.display()));
+    let Some(existing) = read_optional(&path)? else {
+        return Ok(not_present());
+    };
+    if let Agent::Kiro = agent {
+        let ours = format!("{KIRO_FRONT_MATTER}{}\n", INSTRUCTIONS.trim_end());
+        if existing.replace("\r\n", "\n") != ours.replace("\r\n", "\n") {
+            return Ok(RemovalOutcome::LeftAlone(format!(
+                "{} no es el que crea setup (o lo editaste); no se toca",
+                path.display()
+            )));
+        }
+        remove_file(&path)?;
+        return Ok(RemovalOutcome::Removed(format!(
+            "instrucciones borradas: {}",
+            path.display()
+        )));
+    }
+    let Some(updated) = remove_managed_block(&existing)? else {
+        return Ok(not_present());
+    };
+    if updated.trim().is_empty() {
+        remove_file(&path)?;
+        return Ok(RemovalOutcome::Removed(format!(
+            "instrucciones quitadas; {} solo tenía ese bloque y se borró",
+            path.display()
+        )));
+    }
+    write_with_backup(&path, Some(&existing), &updated)?;
+    Ok(RemovalOutcome::Removed(format!(
+        "instrucciones quitadas de {}",
+        path.display()
+    )))
+}
+
 // --- Comprobaciones --------------------------------------------------------
 
 fn classify(commands: Vec<String>, exe: &Path, path_var: &OsStr) -> HookStatus {
@@ -384,16 +640,7 @@ fn classify(commands: Vec<String>, exe: &Path, path_var: &OsStr) -> HookStatus {
 
 pub fn check_session_hook(agent: Agent, exe: &Path, home: &Path, path_var: &OsStr) -> HookStatus {
     if let Agent::Kiro = agent {
-        let mut commands = Vec::new();
-        for path in crew_files(home) {
-            let Ok(Some(text)) = read_optional(&path) else {
-                continue;
-            };
-            if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                json_commands(&v, &mut commands);
-            }
-        }
-        return if commands.iter().any(|c| is_memory_tool_hook(c)) {
+        return if kiro_crew_has_hook(home) {
             HookStatus::Installed
         } else {
             HookStatus::Missing

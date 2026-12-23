@@ -1,7 +1,8 @@
 use memory_tool::domain::error::MemoryError;
 use memory_tool::infrastructure::agents::{
     check, configure, configure_with, find_on_path, merge_claude_config, merge_codex_config,
-    merge_kiro_config, restart_note, Agent, AgentStatus, SetupOutcome,
+    merge_kiro_config, remove_claude_config, remove_codex_config, remove_kiro_config, restart_note,
+    unconfigure_with, Agent, AgentStatus, RemovalOutcome, SetupOutcome,
 };
 use std::path::Path;
 
@@ -429,6 +430,93 @@ mod shims {
         assert_eq!(argv(&bin)?.len(), 1);
         Ok(())
     }
+
+    #[test]
+    fn claude_cli_removes_existing_entry() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("npm dir");
+        std::fs::create_dir_all(&bin)?;
+        make_shim(&bin, "claude.cmd", "exit /b 0\r\n")?;
+        let home = tempfile::tempdir()?;
+        let config = home.path().join(".claude.json");
+        let text = merge_claude_config(None, Path::new(SPACED))?;
+        std::fs::write(&config, &text)?;
+        let out = unconfigure_with(Agent::ClaudeCode, home.path(), bin.as_os_str())?;
+        assert!(matches!(out, RemovalOutcome::Removed(_)), "{out:?}");
+        assert_eq!(argv(&bin)?, ["mcp remove memory-tool --scope user"]);
+        // La CLI es quien edita el archivo: memory-tool no lo toca.
+        assert_eq!(std::fs::read_to_string(&config)?, text);
+        assert!(!home.path().join(".claude.json.bak").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn codex_cli_removes_existing_entry() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("npm dir");
+        std::fs::create_dir_all(&bin)?;
+        make_shim(&bin, "codex.cmd", "exit /b 0\r\n")?;
+        let home = tempfile::tempdir()?;
+        std::fs::create_dir_all(home.path().join(".codex"))?;
+        std::fs::write(
+            home.path().join(".codex").join("config.toml"),
+            merge_codex_config(None, Path::new(SPACED))?,
+        )?;
+        let out = unconfigure_with(Agent::Codex, home.path(), bin.as_os_str())?;
+        assert!(matches!(out, RemovalOutcome::Removed(_)), "{out:?}");
+        assert_eq!(argv(&bin)?, ["mcp remove memory-tool"]);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_cli_remove_reports_stderr_when_entry_exists() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("npm dir");
+        std::fs::create_dir_all(&bin)?;
+        make_shim(&bin, "claude.cmd", "echo boom reason 1>&2\r\nexit /b 1\r\n")?;
+        let home = tempfile::tempdir()?;
+        std::fs::write(
+            home.path().join(".claude.json"),
+            merge_claude_config(None, Path::new("/bin/mt"))?,
+        )?;
+        let r = unconfigure_with(Agent::ClaudeCode, home.path(), bin.as_os_str());
+        match r {
+            Err(MemoryError::Config(m)) => assert!(m.contains("boom reason"), "{m}"),
+            other => panic!("inesperado: {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_cli_remove_without_entry_is_not_present() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("npm dir");
+        std::fs::create_dir_all(&bin)?;
+        make_shim(
+            &bin,
+            "claude.cmd",
+            "echo no such server 1>&2\r\nexit /b 1\r\n",
+        )?;
+        let home = tempfile::tempdir()?;
+        let out = unconfigure_with(Agent::ClaudeCode, home.path(), bin.as_os_str())?;
+        assert!(matches!(out, RemovalOutcome::NotPresent(_)), "{out:?}");
+        assert!(!home.path().join(".claude.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn unparsable_file_is_refused_before_calling_the_cli() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("npm dir");
+        std::fs::create_dir_all(&bin)?;
+        make_shim(&bin, "claude.cmd", "exit /b 0\r\n")?;
+        let home = tempfile::tempdir()?;
+        std::fs::write(home.path().join(".claude.json"), "{no json")?;
+        let r = unconfigure_with(Agent::ClaudeCode, home.path(), bin.as_os_str());
+        assert!(matches!(r, Err(MemoryError::Config(_))), "{r:?}");
+        assert!(!bin.join("argv.txt").exists(), "la CLI no debía ejecutarse");
+        Ok(())
+    }
 }
 
 /// `setup` replaces the file with a rename: a hard link to the old file keeps
@@ -515,5 +603,209 @@ fn failed_rename_cleans_temp_and_keeps_original() -> TestResult {
     assert!(matches!(r, Err(MemoryError::Config(_))), "{r:?}");
     assert!(!home.path().join(".claude.json.memory-tool.tmp").exists());
     assert_eq!(std::fs::read_to_string(&config)?, "{}");
+    Ok(())
+}
+
+// --- uninstall ---------------------------------------------------------------
+
+#[test]
+fn kiro_remove_keeps_other_servers_and_order() -> TestResult {
+    let existing = r#"{"z":1,"mcpServers":{"a":{"command":"x"},"memory-tool":{"command":"/bin/mt","args":["mcp"]},"b":{"command":"y"}},"theme":"dark"}"#;
+    let out = remove_kiro_config(existing)?.ok_or("esperaba un cambio")?;
+    let v = kiro_json(&out)?;
+    assert!(v["mcpServers"].get("memory-tool").is_none());
+    let top: Vec<&str> = v
+        .as_object()
+        .map(|o| o.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    assert_eq!(top, ["z", "mcpServers", "theme"]);
+    let servers: Vec<&str> = v["mcpServers"]
+        .as_object()
+        .map(|o| o.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    assert_eq!(servers, ["a", "b"]);
+    assert_eq!(v["mcpServers"]["b"]["command"], "y");
+    Ok(())
+}
+
+#[test]
+fn remove_undoes_merge() -> TestResult {
+    let original = r#"{"theme":"dark","mcpServers":{"otro":{"command":"x","args":["a"]}}}"#;
+    let merged = merge_kiro_config(Some(original), Path::new(SPACED))?;
+    let removed = remove_kiro_config(&merged)?.ok_or("esperaba un cambio")?;
+    assert_eq!(kiro_json(&removed)?, kiro_json(original)?);
+
+    let merged = merge_claude_config(Some(original), Path::new(SPACED))?;
+    let removed = remove_claude_config(&merged)?.ok_or("esperaba un cambio")?;
+    assert_eq!(kiro_json(&removed)?, kiro_json(original)?);
+    Ok(())
+}
+
+#[test]
+fn remove_without_entry_changes_nothing() -> TestResult {
+    assert_eq!(remove_kiro_config("")?, None);
+    assert_eq!(remove_kiro_config(r#"{"a":1}"#)?, None);
+    assert_eq!(
+        remove_claude_config(r#"{"mcpServers":{"otro":{"command":"x"}}}"#)?,
+        None
+    );
+    assert_eq!(remove_codex_config("")?, None);
+    assert_eq!(
+        remove_codex_config("model = \"x\"\n\n[mcp_servers.otro]\ncommand = \"o\"\n")?,
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn remove_refuses_what_it_cannot_parse() {
+    for bad in ["{no json", "[]", r#"{"mcpServers": []}"#] {
+        let r = remove_kiro_config(bad);
+        assert!(matches!(r, Err(MemoryError::Config(_))), "{bad}: {r:?}");
+        let r = remove_claude_config(bad);
+        assert!(matches!(r, Err(MemoryError::Config(_))), "{bad}: {r:?}");
+    }
+    for bad in ["= nope [", "mcp_servers = 1\n"] {
+        let r = remove_codex_config(bad);
+        assert!(matches!(r, Err(MemoryError::Config(_))), "{bad}: {r:?}");
+    }
+}
+
+#[test]
+fn codex_remove_keeps_comments_and_other_tables() -> TestResult {
+    let original =
+        "# mi comentario\nmodel = \"x\"\n\n[mcp_servers.otro]\ncommand = \"o\" # nota\nargs = []\n";
+    let merged = merge_codex_config(Some(original), Path::new(SPACED))?;
+    assert!(merged.contains("[mcp_servers.memory-tool]"));
+    let removed = remove_codex_config(&merged)?.ok_or("esperaba un cambio")?;
+    assert_eq!(removed, original);
+
+    // Solo estaba memory-tool: el resto del archivo queda igual.
+    let only = merge_codex_config(Some("# c\nmodel = \"x\"\n"), Path::new("/bin/mt"))?;
+    let removed = remove_codex_config(&only)?.ok_or("esperaba un cambio")?;
+    assert!(removed.starts_with("# c\nmodel = \"x\"\n"));
+    assert!(!removed.contains("memory-tool"));
+    let doc: toml_edit::DocumentMut = removed.parse()?;
+    assert_eq!(doc["model"].as_str(), Some("x"));
+    Ok(())
+}
+
+#[test]
+fn unconfigure_kiro_removes_entry_and_keeps_backup() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let empty = tempfile::tempdir()?;
+    let settings = home.path().join(".kiro").join("settings");
+    std::fs::create_dir_all(&settings)?;
+    let original = r#"{"mcpServers":{"otro":{"command":"x"}}}"#;
+    std::fs::write(settings.join("mcp.json"), original)?;
+    let exe = Path::new(SPACED);
+    configure(Agent::Kiro, exe, home.path())?;
+
+    let out = unconfigure_with(Agent::Kiro, home.path(), empty.path().as_os_str())?;
+    assert!(matches!(out, RemovalOutcome::Removed(_)), "{out:?}");
+    assert_eq!(
+        check(Agent::Kiro, exe, home.path()),
+        AgentStatus::NotConfigured
+    );
+    let text = std::fs::read_to_string(settings.join("mcp.json"))?;
+    assert_eq!(kiro_json(&text)?, kiro_json(original)?);
+    assert_eq!(
+        std::fs::read_to_string(settings.join("mcp.json.bak"))?,
+        original
+    );
+
+    // Segunda vez: nada que quitar y el archivo no cambia.
+    let again = unconfigure_with(Agent::Kiro, home.path(), empty.path().as_os_str())?;
+    assert!(matches!(again, RemovalOutcome::NotPresent(_)), "{again:?}");
+    assert_eq!(std::fs::read_to_string(settings.join("mcp.json"))?, text);
+    Ok(())
+}
+
+#[test]
+fn unconfigure_without_files_is_not_present() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let empty = tempfile::tempdir()?;
+    for agent in [Agent::ClaudeCode, Agent::Codex, Agent::Kiro] {
+        let out = unconfigure_with(agent, home.path(), empty.path().as_os_str())?;
+        assert!(
+            matches!(out, RemovalOutcome::NotPresent(_)),
+            "{agent:?}: {out:?}"
+        );
+    }
+    assert_eq!(std::fs::read_dir(home.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn unconfigure_claude_and_codex_without_cli_edit_the_files() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let empty = tempfile::tempdir()?;
+    let exe = Path::new(SPACED);
+    for agent in [Agent::ClaudeCode, Agent::Codex] {
+        configure_with(agent, exe, home.path(), empty.path().as_os_str())?;
+        assert_eq!(check(agent, exe, home.path()), AgentStatus::Configured);
+        let out = unconfigure_with(agent, home.path(), empty.path().as_os_str())?;
+        assert!(
+            matches!(out, RemovalOutcome::Removed(_)),
+            "{agent:?}: {out:?}"
+        );
+        assert_eq!(check(agent, exe, home.path()), AgentStatus::NotConfigured);
+    }
+    Ok(())
+}
+
+#[test]
+fn unconfigure_refuses_unparsable_file_and_leaves_it() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let empty = tempfile::tempdir()?;
+    let settings = home.path().join(".kiro").join("settings");
+    std::fs::create_dir_all(&settings)?;
+    std::fs::write(settings.join("mcp.json"), "{no json")?;
+    std::fs::write(home.path().join(".claude.json"), "{no json")?;
+    for agent in [Agent::Kiro, Agent::ClaudeCode] {
+        let r = unconfigure_with(agent, home.path(), empty.path().as_os_str());
+        assert!(matches!(r, Err(MemoryError::Config(_))), "{agent:?}: {r:?}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(settings.join("mcp.json"))?,
+        "{no json"
+    );
+    assert!(!settings.join("mcp.json.bak").exists());
+    assert_eq!(
+        std::fs::read_to_string(home.path().join(".claude.json"))?,
+        "{no json"
+    );
+    assert!(!home.path().join(".claude.json.bak").exists());
+    Ok(())
+}
+
+/// Igual que `setup`: el archivo se reemplaza con un rename, nunca se trunca.
+#[test]
+fn unconfigure_replaces_file_atomically_without_temp_leftovers() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let empty = tempfile::tempdir()?;
+    let config = home.path().join(".claude.json");
+    let configured = merge_claude_config(Some(r#"{"projects":{"a":1}}"#), Path::new("/bin/mt"))?;
+    std::fs::write(&config, &configured)?;
+    let alias = home.path().join("alias.json");
+    std::fs::hard_link(&config, &alias)?;
+    let temp = home.path().join(".claude.json.memory-tool.tmp");
+    std::fs::write(&temp, "stale")?;
+
+    unconfigure_with(Agent::ClaudeCode, home.path(), empty.path().as_os_str())?;
+
+    assert_eq!(
+        std::fs::read_to_string(&alias)?,
+        configured,
+        "original truncated in place"
+    );
+    assert!(!temp.exists(), "temp file left behind");
+    let v = kiro_json(&std::fs::read_to_string(&config)?)?;
+    assert_eq!(v["projects"]["a"], 1);
+    assert!(v["mcpServers"].get("memory-tool").is_none());
+    assert_eq!(
+        std::fs::read_to_string(home.path().join(".claude.json.bak"))?,
+        configured
+    );
     Ok(())
 }

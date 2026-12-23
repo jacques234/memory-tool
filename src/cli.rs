@@ -1,4 +1,5 @@
-//! Command line: `mcp`, `setup`, `doctor`, `store`, `search`, `list`, `export` and `import`.
+//! Command line: `mcp`, `setup`, `uninstall`, `doctor`, `store`, `search`, `list`, `export`,
+//! `import` and `context`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,7 @@ use serde_json::{json, Value};
 
 use crate::domain::error::MemoryError;
 use crate::domain::models::Kind;
-use crate::infrastructure::agents::{configure, restart_note, Agent, SetupOutcome};
+use crate::infrastructure::agents::{configure, restart_note, Agent, RemovalOutcome, SetupOutcome};
 use crate::infrastructure::doctor::{passed, run_checks, Level};
 use crate::infrastructure::hooks::{
     hook_command, install_instructions, install_session_hook, HookOutcome, InstructionOutcome,
@@ -20,6 +21,7 @@ use crate::infrastructure::models::{
 };
 use crate::infrastructure::paths::{data_dir, db_path, models_dir};
 use crate::infrastructure::store::{ListFilter, Store};
+use crate::infrastructure::uninstall::{delete_data, uninstall_agent};
 use crate::mcp::{run_stdio, McpServer};
 use crate::services::context::{cwd_from_hook_input, render_context, CONTEXT_BUDGET};
 use crate::services::memory_service::{MemoryService, NewMemory, SearchFilter, StoreOutcome};
@@ -48,6 +50,15 @@ enum Command {
     Setup {
         #[arg(value_enum)]
         agent: Agent,
+    },
+    /// Undo setup: remove the MCP server, the start hook and the instructions
+    /// from one agent, or from all of them when no agent is given
+    Uninstall {
+        #[arg(value_enum)]
+        agent: Option<Agent>,
+        /// Also delete the memories and the models (only without an agent)
+        #[arg(long, conflicts_with = "agent")]
+        delete_data: bool,
     },
     /// Check the installation (creates the data folder and database if missing;
     /// downloads models only with --download)
@@ -146,6 +157,7 @@ pub fn run() -> Result<(), MemoryError> {
     match command {
         Command::Mcp => run_mcp(),
         Command::Setup { agent } => run_setup(agent),
+        Command::Uninstall { agent, delete_data } => run_uninstall(agent, delete_data),
         Command::Doctor { download } => run_doctor(download),
         Command::Store {
             text,
@@ -230,6 +242,90 @@ fn run_setup(agent: Agent) -> Result<(), MemoryError> {
     if failed {
         return Err(MemoryError::Config(
             "setup terminó con errores en el hook o las instrucciones".into(),
+        ));
+    }
+    Ok(())
+}
+
+const ALL_AGENTS: [Agent; 3] = [Agent::ClaudeCode, Agent::Codex, Agent::Kiro];
+
+fn agent_name(agent: Agent) -> String {
+    use clap::ValueEnum;
+    agent
+        .to_possible_value()
+        .map(|value| value.get_name().to_string())
+        .unwrap_or_default()
+}
+
+/// Folders of the Hugging Face cache that hold the models when `HF_HOME` is set.
+const HF_MODEL_FOLDERS: &str = "models--Xenova--multilingual-e5-small, \
+     models--intfloat--multilingual-e5-small y models--jinaai--jina-reranker-v2-base-multilingual";
+
+fn run_uninstall(agent: Option<Agent>, delete_data_too: bool) -> Result<(), MemoryError> {
+    let home = home_dir()?;
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let agents = agent.map_or_else(|| ALL_AGENTS.to_vec(), |one| vec![one]);
+    let mut failed = false;
+    for agent in agents {
+        println!("{}:", agent_name(agent));
+        for step in uninstall_agent(agent, &home, &path_var) {
+            match step {
+                Ok(
+                    RemovalOutcome::Removed(msg)
+                    | RemovalOutcome::NotPresent(msg)
+                    | RemovalOutcome::LeftAlone(msg)
+                    | RemovalOutcome::ManualSteps(msg),
+                ) => println!("  {}", msg.replace('\n', "\n  ")),
+                Err(e) => {
+                    eprintln!("  error: {e}");
+                    failed = true;
+                }
+            }
+        }
+    }
+    let dir = data_dir()?;
+    if delete_data_too {
+        match delete_data(&dir) {
+            Ok(removed) if removed.is_empty() => println!("No había datos en {}.", dir.display()),
+            Ok(removed) => {
+                for path in removed {
+                    println!("Borrado: {}", path.display());
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                failed = true;
+            }
+        }
+        if let Ok(hf) = std::env::var("HF_HOME") {
+            println!(
+                "Los modelos están en la caché de Hugging Face ({hf}) y no se tocan. Si quieres \
+                 borrarlos, quita solo sus carpetas: {HF_MODEL_FOLDERS}."
+            );
+        }
+    } else if agent.is_none() {
+        println!(
+            "Tus memorias y los modelos siguen en {}. Para borrarlos: \
+             \"memory-tool uninstall --delete-data\".",
+            dir.display()
+        );
+    }
+    println!("Reinicia los agentes abiertos para que dejen de usar memory-tool.");
+    if agent.is_none() {
+        let exe = std::env::current_exe().map_err(io_err)?;
+        println!(
+            "El binario sigue instalado: borra {} (o ejecuta \"cargo uninstall memory-tool\" \
+             si lo instalaste con cargo).",
+            exe.display()
+        );
+        println!(
+            "Las copias .bak que dejó setup siguen junto a cada archivo; bórralas cuando no \
+             las necesites."
+        );
+    }
+    if failed {
+        return Err(MemoryError::Config(
+            "uninstall terminó con errores; lo que no dio error sí se quitó".into(),
         ));
     }
     Ok(())
@@ -510,4 +606,56 @@ fn exit_now() -> ! {
         }
     }
     std::process::exit(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Option<Command> {
+        let argv = std::iter::once("memory-tool").chain(args.iter().copied());
+        Cli::try_parse_from(argv).ok().map(|cli| cli.command)
+    }
+
+    #[test]
+    fn uninstall_defaults_to_every_agent_and_keeps_the_data() {
+        assert!(matches!(
+            parse(&["uninstall"]),
+            Some(Command::Uninstall {
+                agent: None,
+                delete_data: false
+            })
+        ));
+    }
+
+    #[test]
+    fn uninstall_accepts_one_agent() {
+        assert!(matches!(
+            parse(&["uninstall", "codex"]),
+            Some(Command::Uninstall {
+                agent: Some(Agent::Codex),
+                delete_data: false
+            })
+        ));
+        assert!(parse(&["uninstall", "nope"]).is_none());
+    }
+
+    #[test]
+    fn deleting_the_data_is_explicit_and_only_for_a_full_uninstall() {
+        assert!(matches!(
+            parse(&["uninstall", "--delete-data"]),
+            Some(Command::Uninstall {
+                agent: None,
+                delete_data: true
+            })
+        ));
+        assert!(parse(&["uninstall", "codex", "--delete-data"]).is_none());
+        assert!(parse(&["uninstall", "--delete-data", "kiro"]).is_none());
+    }
+
+    #[test]
+    fn every_agent_has_a_name() {
+        let names: Vec<String> = ALL_AGENTS.into_iter().map(agent_name).collect();
+        assert_eq!(names, ["claude-code", "codex", "kiro"]);
+    }
 }
