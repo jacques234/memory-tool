@@ -9,7 +9,7 @@ Dos comandos:
 ```bash
 # 1. Instalar el binario (Windows PowerShell)
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/jacques234/memory-tool/releases/latest/download/memory-tool-installer.ps1 | iex"
-# macOS / Linux
+# Linux (x86_64)
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/jacques234/memory-tool/releases/latest/download/memory-tool-installer.sh | sh
 
 # 2. Descargar los modelos y configurar tu agente
@@ -27,6 +27,8 @@ winget install Microsoft.VCRedist.2015+.x64
 ```
 
 **Requisito en Linux:** el binario necesita glibc 2.39 o superior y OpenSSL 3 (x86_64). Sirven Ubuntu 24.04, Debian 13 y Fedora 40 o posteriores; en Ubuntu 22.04 o Debian 12 no arranca. El límite lo pone la librería de ONNX Runtime que se enlaza dentro del ejecutable.
+
+**macOS:** no hay binario publicado ni se prueba en esa plataforma.
 
 ### Compilar desde el código fuente
 

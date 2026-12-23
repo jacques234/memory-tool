@@ -37,7 +37,7 @@ jobs:
         # The same runners the release workflow builds on (see
         # dist-workspace.toml), so a platform that cannot build fails here
         # and not when a version is tagged.
-        os: [ubuntu-24.04, windows-2022, macos-15]
+        os: [ubuntu-24.04, windows-2022]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
