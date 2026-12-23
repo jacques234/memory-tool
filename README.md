@@ -4,14 +4,7 @@ Memoria local de largo plazo para agentes de código (Claude Code, Codex, Kiro).
 
 ## Instalación
 
-> **El repositorio es privado.** Los instaladores de una línea de abajo descargan sin credenciales, así que solo funcionan si el repositorio es público. Mientras sea privado, instala de una de estas formas:
->
-> - **Binario de la release:** con tu sesión de GitHub abierta en el navegador, descarga desde la página de *Releases* el archivo de tu plataforma (`memory-tool-x86_64-pc-windows-msvc.zip`, `memory-tool-x86_64-unknown-linux-gnu.tar.xz` o `memory-tool-aarch64-apple-darwin.tar.xz`), descomprímelo y copia `memory-tool` (o `memory-tool.exe`) a una carpeta de tu `PATH`, por ejemplo `~/.cargo/bin`.
-> - **Desde el código fuente:** ver [Compilar desde el código fuente](#compilar-desde-el-código-fuente).
->
-> Después sigue con el paso 2 (`memory-tool setup ...`).
-
-Dos comandos (repositorio público):
+Dos comandos:
 
 ```bash
 # 1. Instalar el binario (Windows PowerShell)
@@ -44,15 +37,6 @@ memory-tool setup claude-code
 
 - Para instalar una versión concreta añade `--tag v<versión>`.
 - En Windows hacen falta las Build Tools de Visual Studio con la carga de trabajo "Desarrollo para el escritorio con C++" (MSVC y Windows SDK), además del runtime de Visual C++ de arriba.
-- Si el repositorio es privado, `cargo` necesita tus credenciales de git. La forma más simple es que use tu `git` (con su gestor de credenciales):
-
-  ```bash
-  # bash
-  CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --locked --git ...
-  # PowerShell
-  $env:CARGO_NET_GIT_FETCH_WITH_CLI = "true"; cargo install --locked --git ...
-  ```
-
 - **Reinstalar en Windows:** mientras un agente tiene una sesión abierta, Windows bloquea `memory-tool.exe` (el agente lo mantiene en marcha con `memory-tool mcp`) y `cargo install` o el instalador fallan al reemplazarlo. Cierra antes las sesiones de Claude Code, Codex y Kiro.
 
 ## Agentes soportados
