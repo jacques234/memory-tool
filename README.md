@@ -87,9 +87,11 @@ The instruction blocks sit between `<!-- memory-tool:start -->` and `<!-- memory
 - `memory-tool setup <agent>`: downloads the models, configures the agent and installs the hook and the instructions.
 - `memory-tool uninstall [agent] [--delete-data]`: undoes `setup` for one agent, or for all of them if you do not name one. It keeps your memories and the models unless you pass `--delete-data` (see Uninstalling).
 - `memory-tool doctor [--download]`: checks the installation (data folder, database, FTS5, that the embedding model and the re-ranker load, agents, hooks and instructions, `project_id`). It creates the data folder and the database if they are missing, but only downloads models with `--download`. It exits with an error if something fails; a warning (for example, no agent configured) does not count as a failure.
-- `memory-tool store "text" [--project P] [--metadata '{"k":"v"}'] [--kind K] [--force]`: saves a memory (see Kinds and Duplicates).
-- `memory-tool search "query" [--project P] [--limit N] [--kind K]`: searches memories.
-- `memory-tool list [--project P | --all] [--kind K] [--limit N]`: lists memories by update date, newest first (short id, date, kind, project with `--all`, and first line). By default, the current project and 20 results. It does not load the models.
+- `memory-tool store "text" [--project P] [--metadata '{"k":"v"}'] [--kind K] [--force] [--supersedes ID] [--rejected]`: saves a memory (see Kinds, Life of a memory and Duplicates).
+- `memory-tool search "query" [--project P] [--limit N] [--kind K] [--include-superseded]`: searches the active memories, and with `--include-superseded` also the ones that were replaced.
+- `memory-tool list [--project P | --all] [--kind K] [--limit N] [--status S]`: lists memories by update date, newest first (short id, date, kind, project with `--all`, and first line). By default, the active memories of the current project and 20 results; `--status superseded` lists the replaced ones and `--status deleted` the trash. It does not load the models.
+- `memory-tool restore <id>`: brings a memory back from the trash, or makes a replaced one active again. It does not load the models.
+- `memory-tool purge`: empties the trash now instead of waiting 30 days. It does not load the models.
 - `memory-tool export <file> [--project P]`: exports to JSON (every project if you do not pass `--project`). It does not load the models.
 - `memory-tool import <file>`: imports an exported file. It needs the models (it recomputes the embeddings) and never downloads them. It prints `importadas N, omitidas M` ("imported N, skipped M").
 - `memory-tool context [--project P]`: prints the project's memories as session-start context (the hook uses it). It does not load the models and always exits with code 0: on any error it writes to stderr and leaves stdout empty.
@@ -110,17 +112,29 @@ Every memory has a `kind` (`project` by default). A value outside this list is a
 
 Older databases (v1) are migrated automatically when opened; the `kind` comes from `metadata.type` if it is a valid value and is `project` otherwise. `memory_search` and `search` accept `kind` as a filter.
 
+### Life of a memory
+
+A memory is `active`, `superseded` or in the trash (`deleted`). Only active memories are searched, injected at session start and compared when looking for duplicates.
+
+- **Replacing.** When a fact changes, store the new memory with `supersedes` set to the id of the old one (`--supersedes` on the command line). Both changes are written together: the old memory becomes `superseded`, points to the new one in `superseded_by` and is kept as history. `memory_search` with `include_superseded: true` (`--include-superseded`) also returns the replaced memories. `memory_update` is for fixing a memory without changing the fact: it overwrites the text and keeps no history.
+- **Trash.** `memory_delete` sends a memory to the trash. It is erased 30 days later, the next time the MCP server starts or you run `store`, `search` or `import`, or right away with `memory-tool purge`. `memory_update` with `restore: true`, or `memory-tool restore <id>`, brings it back; the same call makes a superseded memory active again. `memory_delete` with `permanent: true` erases it at once: use it for something that should never have been stored, such as a secret.
+- **Rejected alternatives.** A memory that records what was considered and turned down ("we evaluated Kafka and dropped it for cost") is still valid knowledge, so it is not a status: store it with `rejected: true` (`--rejected`). Search returns it labelled `rejected: true` and always after the accepted memories, so it does not pass for the answer to "what do we use?".
+
+Wherever an id is asked for, its first 8 characters (the ones `list` and the session-start context show) are enough when they match a single memory.
+
+A database written before these fields existed (schema v2) is migrated when it is opened, after a copy is saved as `memory.db.v2.bak`. Every memory becomes `active`, and the ones that search used to hide because all of their text carried a Spanish phrase such as "descartamos" or "se descartó" ("we discarded", "it was discarded") are flagged `rejected`, once. Fix a wrong flag with `memory_update` and `rejected: false`.
+
 ### Duplicates and updates
 
-If you save something nearly identical (similarity >= 0.94, calibrated with the real models) to a memory of the same project, `memory_store` does not save it and answers `stored: false` with `duplicate_of` (id, kind, content and similarity) and a hint. If the fact changed, call `memory_update` with that id (it accepts `content`, `kind` and `metadata`, and keeps the `id` and the creation date). If it is something else, repeat the call with `force: true`. On the command line, `store` prints the hint and exits with code 0; `--force` saves anyway.
+If you save something nearly identical (similarity >= 0.94, calibrated with the real models) to an active memory of the same project, `memory_store` does not save it and answers `stored: false` with `duplicate_of` (id, kind, content and similarity) and a hint. If the fact changed, store it again with `supersedes` set to that id. If you are only fixing the text, call `memory_update` with that id (it accepts `content`, `kind`, `metadata`, `rejected` and `restore`, and keeps the `id` and the creation date). If it is something else, repeat the call with `force: true`. On the command line, `store` prints the hint and exits with code 0; `--force` saves anyway.
 
 ### Export and import
 
-`export` writes a JSON file with `format: "memory-tool-export"`, `version: 1`, `exported_at` and the list of memories (`id`, `project_id`, `kind`, `content`, `metadata`, `created_at`, `updated_at`). It does not include embeddings, so it is portable across model versions. `import` validates the whole file before writing (a different `format`, a higher `version` or an invalid `kind` abort without importing anything), keeps ids, dates and kinds, and skips memories whose id already exists or that repeat the same project and content. It does not apply the semantic duplicate detection.
+`export` writes a JSON file with `format: "memory-tool-export"`, `version: 2`, `exported_at` and the list of memories (`id`, `project_id`, `kind`, `content`, `metadata`, `created_at`, `updated_at`, `status`, and `superseded_by` and `rejected` when they apply). It holds the active memories and the ones they replaced, not the trash. It does not include embeddings, so it is portable across model versions. `import` validates the whole file before writing (a different `format`, a higher `version` or an invalid `kind` abort without importing anything), keeps ids, dates, kinds and statuses, and skips memories whose id already exists or that repeat the same project and content. It does not apply the semantic duplicate detection. Files with `version: 1` are still accepted; their memories come in as active.
 
 ### Session-start context (`context`)
 
-It prints a header and the project's memories by kind priority (`decision`, `preference`, `command`, `gotcha`, `project`) and, within each kind, from newest to oldest, up to a budget of 4000 characters; what does not fit is summarized in one line, `(+N memorias más: ...)` ("+N more memories"). The project comes from `--project`; otherwise from the `cwd` field of the JSON the hook receives on stdin; otherwise from `MEMORY_TOOL_PROJECT` or the current directory. If there is no database, project or memories, it prints nothing.
+It prints a header and the project's active memories by kind priority (`decision`, `preference`, `command`, `gotcha`, `project`) and, within each kind, from newest to oldest with the rejected alternatives last and marked `(rechazada)` ("rejected"), up to a budget of 4000 characters; what does not fit is summarized in one line, `(+N memorias más: ...)` ("+N more memories"). The project comes from `--project`; otherwise from the `cwd` field of the JSON the hook receives on stdin; otherwise from `MEMORY_TOOL_PROJECT` or the current directory. If there is no database, project or memories, it prints nothing.
 
 ## Data
 
@@ -138,10 +152,6 @@ Quantized to int8, with revisions pinned to a specific Hugging Face commit:
 - Re-ranker: `jinaai/jina-reranker-v2-base-multilingual` (`onnx/model_quantized.onnx`).
 
 Total download: about 432 MB (once). Peak RAM during a search: about 1.1 GB. A `search` from the command line takes about 4 s because it loads the models; in `mcp` mode the models stay loaded and later searches are fast.
-
-## Known limitation
-
-Memories whose text contains a discarded-decision marker are hidden from the results unless the query also talks about discarding. The markers are Spanish phrases such as "descartamos", "se descartó" and "no usaremos" ("we discarded", "it was discarded", "we will not use"); the full list is in `src/services/ranking.rs`.
 
 ## Development
 

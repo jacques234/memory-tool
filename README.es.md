@@ -81,9 +81,11 @@ Los bloques de instrucciones van entre `<!-- memory-tool:start -->` y `<!-- memo
 - `memory-tool setup <agente>`: descarga modelos, configura el agente e instala el hook y las instrucciones.
 - `memory-tool uninstall [agente] [--delete-data]`: deshace `setup` en un agente, o en todos si no indicas ninguno. Conserva tus memorias y los modelos salvo que pases `--delete-data` (ver Desinstalar).
 - `memory-tool doctor [--download]`: comprueba la instalación (carpeta de datos, base de datos, FTS5, que el modelo de embeddings y el re-ranker cargan, agentes, hooks e instrucciones, `project_id`). Crea la carpeta de datos y la base de datos si faltan, pero solo descarga modelos con `--download`. Sale con error si algo falla; un aviso (por ejemplo, ningún agente configurado) no cuenta como fallo.
-- `memory-tool store "texto" [--project P] [--metadata '{"k":"v"}'] [--kind K] [--force]`: guarda una memoria (ver Tipos y Duplicados).
-- `memory-tool search "consulta" [--project P] [--limit N] [--kind K]`: busca memorias.
-- `memory-tool list [--project P | --all] [--kind K] [--limit N]`: lista memorias por fecha de actualización descendente (id corto, fecha, tipo, proyecto con `--all` y primera línea). Por defecto, el proyecto actual y 20 resultados. No carga modelos.
+- `memory-tool store "texto" [--project P] [--metadata '{"k":"v"}'] [--kind K] [--force] [--supersedes ID] [--rejected]`: guarda una memoria (ver Tipos, Vida de una memoria y Duplicados).
+- `memory-tool search "consulta" [--project P] [--limit N] [--kind K] [--include-superseded]`: busca en las memorias vigentes y, con `--include-superseded`, también en las reemplazadas.
+- `memory-tool list [--project P | --all] [--kind K] [--limit N] [--status S]`: lista memorias por fecha de actualización descendente (id corto, fecha, tipo, proyecto con `--all` y primera línea). Por defecto, las memorias vigentes del proyecto actual y 20 resultados; `--status superseded` lista las reemplazadas y `--status deleted` la papelera. No carga modelos.
+- `memory-tool restore <id>`: recupera una memoria de la papelera o vuelve vigente una reemplazada. No carga modelos.
+- `memory-tool purge`: vacía la papelera ahora en vez de esperar 30 días. No carga modelos.
 - `memory-tool export <archivo> [--project P]`: exporta a JSON (todos los proyectos si no pasas `--project`). No carga modelos.
 - `memory-tool import <archivo>`: importa un archivo exportado. Necesita los modelos (recalcula los embeddings) y nunca los descarga. Imprime `importadas N, omitidas M`.
 - `memory-tool context [--project P]`: imprime las memorias del proyecto como contexto de inicio de sesión (lo usa el hook). No carga modelos y siempre sale con código 0: ante cualquier error escribe a stderr y deja stdout vacío.
@@ -104,17 +106,29 @@ Cada memoria tiene un `kind` (por defecto `project`). Un valor fuera de la lista
 
 Las bases de datos anteriores (v1) se migran solas al abrirlas; el `kind` sale de `metadata.type` si es un valor válido y, si no, es `project`. `memory_search` y `search` aceptan `kind` para filtrar.
 
+### Vida de una memoria
+
+Una memoria está `active` (vigente), `superseded` (reemplazada) o en la papelera (`deleted`). Solo las vigentes se buscan, se inyectan al inicio de sesión y se comparan al detectar duplicados.
+
+- **Reemplazar.** Cuando un hecho cambia, guarda la memoria nueva con `supersedes` y el id de la anterior (`--supersedes` en la CLI). Los dos cambios se escriben juntos: la anterior pasa a `superseded`, apunta a la nueva en `superseded_by` y se conserva como historial. `memory_search` con `include_superseded: true` (`--include-superseded`) devuelve también las reemplazadas. `memory_update` sirve para corregir una memoria sin que cambie el hecho: pisa el texto y no guarda historial.
+- **Papelera.** `memory_delete` manda la memoria a la papelera. Se borra 30 días después, la siguiente vez que arranca el servidor MCP o ejecutas `store`, `search` o `import`, o al momento con `memory-tool purge`. `memory_update` con `restore: true`, o `memory-tool restore <id>`, la recupera; la misma llamada vuelve vigente una memoria reemplazada. `memory_delete` con `permanent: true` la borra al instante: úsalo para algo que nunca debió guardarse, como un secreto.
+- **Alternativas rechazadas.** Una memoria que registra lo que se evaluó y se descartó ("evaluamos Kafka y lo descartamos por coste") sigue siendo conocimiento válido, así que no es un estado: guárdala con `rejected: true` (`--rejected`). La búsqueda la devuelve etiquetada con `rejected: true` y siempre después de las aceptadas, para que no pase por la respuesta a "¿qué usamos?".
+
+Donde se pide un id bastan sus primeros 8 caracteres (los que muestran `list` y el contexto de inicio), si coinciden con una sola memoria.
+
+Una base de datos escrita antes de que existieran estos campos (esquema v2) se migra al abrirla, después de guardar una copia en `memory.db.v2.bak`. Todas las memorias quedan `active`, y las que la búsqueda ocultaba porque todo su texto llevaba una frase como "descartamos" o "se descartó" se marcan `rejected`, una sola vez. Corrige una marca equivocada con `memory_update` y `rejected: false`.
+
 ### Duplicados y actualización
 
-Si guardas algo casi idéntico (similitud >= 0,94, calibrada con los modelos reales) a una memoria del mismo proyecto, `memory_store` no guarda y responde `stored: false` con `duplicate_of` (id, tipo, contenido y similitud) y un aviso. Si el hecho cambió, llama a `memory_update` con ese id (acepta `content`, `kind` y `metadata`; conserva `id` y fecha de creación). Si es otra cosa, repite con `force: true`. En la CLI, `store` imprime el aviso y sale con código 0; `--force` guarda igualmente.
+Si guardas algo casi idéntico (similitud >= 0,94, calibrada con los modelos reales) a una memoria vigente del mismo proyecto, `memory_store` no guarda y responde `stored: false` con `duplicate_of` (id, tipo, contenido y similitud) y un aviso. Si el hecho cambió, vuelve a guardar con `supersedes` y ese id. Si solo corriges el texto, llama a `memory_update` con ese id (acepta `content`, `kind`, `metadata`, `rejected` y `restore`; conserva `id` y fecha de creación). Si es otra cosa, repite con `force: true`. En la CLI, `store` imprime el aviso y sale con código 0; `--force` guarda igualmente.
 
 ### Exportar e importar
 
-`export` escribe un JSON con `format: "memory-tool-export"`, `version: 1`, `exported_at` y la lista de memorias (`id`, `project_id`, `kind`, `content`, `metadata`, `created_at`, `updated_at`). No incluye embeddings, así que es portable entre versiones de modelo. `import` valida todo el archivo antes de escribir (otro `format`, una `version` mayor o un `kind` inválido abortan sin importar nada), conserva ids, fechas y tipos, y omite las memorias cuyo id ya existe o que repiten el mismo proyecto y contenido. No aplica la detección de duplicados semántica.
+`export` escribe un JSON con `format: "memory-tool-export"`, `version: 2`, `exported_at` y la lista de memorias (`id`, `project_id`, `kind`, `content`, `metadata`, `created_at`, `updated_at`, `status`, y `superseded_by` y `rejected` cuando aplican). Lleva las memorias vigentes y las que estas reemplazaron, no la papelera. No incluye embeddings, así que es portable entre versiones de modelo. `import` valida todo el archivo antes de escribir (otro `format`, una `version` mayor o un `kind` inválido abortan sin importar nada), conserva ids, fechas, tipos y estados, y omite las memorias cuyo id ya existe o que repiten el mismo proyecto y contenido. No aplica la detección de duplicados semántica. Los archivos con `version: 1` se siguen aceptando; sus memorias entran como vigentes.
 
 ### Contexto de inicio (`context`)
 
-Imprime un encabezado y las memorias del proyecto por prioridad de tipo (`decision`, `preference`, `command`, `gotcha`, `project`) y, dentro de cada tipo, de más reciente a más antigua, hasta un presupuesto de 4000 caracteres; lo que no cabe se resume en una línea `(+N memorias más: ...)`. El proyecto sale de `--project`; si no, del campo `cwd` del JSON que el hook recibe por stdin; si no, de `MEMORY_TOOL_PROJECT` o del directorio actual. Si no hay base de datos, proyecto o memorias, no imprime nada.
+Imprime un encabezado y las memorias vigentes del proyecto por prioridad de tipo (`decision`, `preference`, `command`, `gotcha`, `project`) y, dentro de cada tipo, de más reciente a más antigua con las alternativas rechazadas al final y marcadas `(rechazada)`, hasta un presupuesto de 4000 caracteres; lo que no cabe se resume en una línea `(+N memorias más: ...)`. El proyecto sale de `--project`; si no, del campo `cwd` del JSON que el hook recibe por stdin; si no, de `MEMORY_TOOL_PROJECT` o del directorio actual. Si no hay base de datos, proyecto o memorias, no imprime nada.
 
 ## Datos
 
@@ -132,10 +146,6 @@ Cuantizados a int8, con revisiones fijadas a un commit concreto de Hugging Face:
 - Re-ranker: `jinaai/jina-reranker-v2-base-multilingual` (`onnx/model_quantized.onnx`).
 
 Descarga total: unos 432 MB (una sola vez). Pico de RAM durante una búsqueda: unos 1,1 GB. Un `search` desde la CLI tarda unos 4 s porque carga los modelos; en modo `mcp` los modelos quedan cargados y las búsquedas siguientes son rápidas.
-
-## Limitación conocida
-
-Las memorias cuyo texto contiene un marcador de decisión descartada (por ejemplo "descartamos", "se descartó", "no usaremos"; lista completa en `src/services/ranking.rs`) se ocultan de los resultados salvo que la consulta también hable de descartar.
 
 ## Desarrollo
 

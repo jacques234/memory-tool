@@ -94,3 +94,12 @@
 - [x] Los datos se conservan por defecto; `--delete-data` (solo en la desinstalación completa) borra `memory.db`, sus copias y `models/`, y nada más de la carpeta de datos.
 - [x] Copia automática `memory.db.v<N>.bak` antes de migrar el esquema, y error claro ante una base de datos más nueva que el binario.
 - [x] `README.md` y `README.es.md` documentan `uninstall` y la actualización, a la par.
+
+## Slice 13: Estado de las memorias
+
+- [x] Esquema SQLite v3: `status` (`active`, `superseded`, `deleted`), `superseded_by`, `rejected` y `deleted_at`; migración automática desde v2 con copia previa.
+- [x] Reemplazo con historial: `memory_store` con `supersedes` guarda la nueva y marca la anterior como `superseded` en una transacción; `memory_search` con `include_superseded`.
+- [x] Papelera: `memory_delete` deja de borrar (purga a los 30 días, `permanent: true` para borrar ya), `memory_update` con `restore`, y CLI `restore`, `purge` y `list --status`.
+- [x] Alternativas rechazadas: marca `rejected` que pone quien guarda; la búsqueda las etiqueta y las ordena después de las aceptadas. Sustituye a la lista de frases en español que tenía `ranking.rs`.
+- [x] Ids cortos (8 caracteres) donde se pide un id; export v2 con historial y sin papelera.
+- [x] `README.md`, `README.es.md`, instrucciones del agente y descripciones de las herramientas al día.
