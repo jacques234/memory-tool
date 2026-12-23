@@ -415,3 +415,125 @@ fn open_existing_migrates_v1_database() -> Result<(), TestError> {
     );
     Ok(())
 }
+
+fn user_version(path: &std::path::Path) -> Result<i64, TestError> {
+    let conn = rusqlite::Connection::open(path)?;
+    Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
+}
+
+fn file_names(dir: &std::path::Path) -> Result<Vec<String>, TestError> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)?
+        .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_, _>>()?;
+    names.sort();
+    Ok(names)
+}
+
+#[test]
+fn migration_backs_up_the_v1_database_first() -> Result<(), TestError> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("memory.db");
+    create_v1_db(&path)?;
+    let store = Store::open(&path, "test-hash", 4)?;
+    assert_eq!(store.schema_version()?, 2);
+    drop(store);
+
+    let backup = dir.path().join("memory.db.v1.bak");
+    assert_eq!(user_version(&backup)?, 1);
+    let conn = rusqlite::Connection::open(&backup)?;
+    let memories: i64 = conn.query_row("SELECT count(*) FROM memories", [], |r| r.get(0))?;
+    let chunks: i64 = conn.query_row("SELECT count(*) FROM chunks", [], |r| r.get(0))?;
+    assert_eq!((memories, chunks), (3, 3));
+    // La copia es de antes de migrar: no tiene las columnas nuevas.
+    assert!(conn.prepare("SELECT kind FROM memories").is_err());
+    drop(conn);
+    assert!(
+        !file_names(dir.path())?.iter().any(|n| n.ends_with(".tmp")),
+        "{:?}",
+        file_names(dir.path())?
+    );
+    Ok(())
+}
+
+#[test]
+fn open_existing_backs_up_before_migrating() -> Result<(), TestError> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("memory.db");
+    create_v1_db(&path)?;
+    let store = Store::open_existing(&path, Duration::from_millis(500))?.ok_or("none")?;
+    assert_eq!(store.schema_version()?, 2);
+    drop(store);
+    assert_eq!(user_version(&dir.path().join("memory.db.v1.bak"))?, 1);
+    Ok(())
+}
+
+#[test]
+fn no_backup_without_a_migration() -> Result<(), TestError> {
+    let (dir, store) = temp_store("test-hash", 4)?;
+    drop(store);
+    let path = dir.path().join("nested").join("memory.db");
+    drop(Store::open(&path, "test-hash", 4)?);
+    drop(Store::open_existing(&path, Duration::from_millis(500))?);
+    let names = file_names(&dir.path().join("nested"))?;
+    assert!(!names.iter().any(|n| n.ends_with(".bak")), "{names:?}");
+    Ok(())
+}
+
+#[test]
+fn stale_backup_is_replaced_by_a_fresh_one() -> Result<(), TestError> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("memory.db");
+    create_v1_db(&path)?;
+    let backup = dir.path().join("memory.db.v1.bak");
+    std::fs::write(&backup, "copia vieja de un intento anterior")?;
+    drop(Store::open(&path, "test-hash", 4)?);
+    assert_eq!(user_version(&backup)?, 1);
+    Ok(())
+}
+
+#[test]
+fn concurrent_migration_backs_up_the_old_schema() -> Result<(), TestError> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("memory.db");
+    create_v1_db(&path)?;
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let path = path.clone();
+            std::thread::spawn(move || -> Result<i64, String> {
+                let store = Store::open(&path, "test-hash", 4).map_err(|e| e.to_string())?;
+                store.schema_version().map_err(|e| e.to_string())
+            })
+        })
+        .collect();
+    for h in handles {
+        assert_eq!(h.join().map_err(|_| "thread panicked")??, 2);
+    }
+    assert_eq!(user_version(&dir.path().join("memory.db.v1.bak"))?, 1);
+    Ok(())
+}
+
+#[test]
+fn database_from_a_newer_version_is_refused_untouched() -> Result<(), TestError> {
+    let (dir, store) = temp_store("test-hash", 4)?;
+    drop(store);
+    let path = dir.path().join("nested").join("memory.db");
+    {
+        let conn = rusqlite::Connection::open(&path)?;
+        conn.pragma_update(None, "user_version", 3)?;
+    }
+    match Store::open(&path, "test-hash", 4) {
+        Err(MemoryError::Storage(msg)) => {
+            assert!(msg.contains("v3"), "{msg}");
+            assert!(msg.contains("actualiza memory-tool"), "{msg}");
+        }
+        other => panic!("esperaba Storage, llegó {:?}", other.map(|_| ())),
+    }
+    assert!(matches!(
+        Store::open_existing(&path, Duration::from_millis(500)),
+        Err(MemoryError::Storage(_))
+    ));
+    assert_eq!(user_version(&path)?, 3);
+    let names = file_names(&dir.path().join("nested"))?;
+    assert!(!names.iter().any(|n| n.ends_with(".bak")), "{names:?}");
+    Ok(())
+}

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{
@@ -167,11 +167,75 @@ fn connect(path: &Path, busy_timeout: Duration) -> Result<Connection, MemoryErro
     Ok(conn)
 }
 
-/// Applies pending migrations (v0 -> 1 -> 2) inside the caller's IMMEDIATE transaction.
-fn migrate(tx: &Transaction<'_>) -> Result<(), MemoryError> {
-    let version: i64 = tx
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .map_err(db)?;
+fn user_version(conn: &Connection) -> Result<i64, MemoryError> {
+    conn.pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(db)
+}
+
+/// Where the copy of a database at schema `version` goes: `memory.db.v<N>.bak`.
+fn backup_path(path: &Path, version: i64) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".v{version}.bak"));
+    PathBuf::from(name)
+}
+
+/// Copies the database to `memory.db.v<N>.bak` before a migration changes it.
+/// Runs on its own connection while the caller holds the write lock, so the
+/// copy is exactly the pre-migration state (WAL readers are not blocked).
+/// `VACUUM INTO` writes a temporary file that is then renamed, so the backup
+/// is either complete or absent.
+fn backup_before_migration(
+    path: &Path,
+    version: i64,
+    busy_timeout: Duration,
+) -> Result<(), MemoryError> {
+    let target = backup_path(path, version);
+    let fail = |e: String| {
+        MemoryError::Storage(format!(
+            "no se pudo guardar la copia {} antes de actualizar la base de datos: {e}",
+            target.display()
+        ))
+    };
+    let mut temp = target.as_os_str().to_owned();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
+    match std::fs::remove_file(&temp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(fail(e.to_string())),
+    }
+    let result = (|| -> Result<(), String> {
+        let reader = Connection::open(path).map_err(|e| e.to_string())?;
+        reader
+            .busy_timeout(busy_timeout)
+            .map_err(|e| e.to_string())?;
+        reader
+            .execute("VACUUM INTO ?1", params![temp.to_string_lossy()])
+            .map_err(|e| e.to_string())?;
+        drop(reader);
+        std::fs::rename(&temp, &target).map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result.map_err(fail)
+}
+
+/// Applies pending migrations (v0 -> 1 -> 2) inside the caller's IMMEDIATE
+/// transaction. A database that already has data is copied first; one written
+/// by a newer memory-tool is refused, because this binary would misread it.
+fn migrate(tx: &Transaction<'_>, path: &Path, busy_timeout: Duration) -> Result<(), MemoryError> {
+    let version = user_version(tx)?;
+    if version > SCHEMA_VERSION {
+        return Err(MemoryError::Storage(format!(
+            "{} tiene el esquema v{version} y este binario solo entiende hasta v{SCHEMA_VERSION}: \
+             actualiza memory-tool",
+            path.display()
+        )));
+    }
+    if (1..SCHEMA_VERSION).contains(&version) {
+        backup_before_migration(path, version, busy_timeout)?;
+    }
     if version < 1 {
         tx.execute_batch(MIGRATION_1).map_err(db)?;
     }
@@ -194,12 +258,13 @@ impl Store {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| MemoryError::Storage(e.to_string()))?;
         }
-        let mut conn = connect(path, Duration::from_millis(5000))?;
+        let busy_timeout = Duration::from_millis(5000);
+        let mut conn = connect(path, busy_timeout)?;
         // IMMEDIATE + re-check so concurrent first opens migrate only once.
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db)?;
-        migrate(&tx)?;
+        migrate(&tx, path, busy_timeout)?;
         let stored: Option<String> = tx
             .query_row(
                 "SELECT value FROM meta WHERE key='embedding_model'",
@@ -252,7 +317,7 @@ impl Store {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db)?;
-        migrate(&tx)?;
+        migrate(&tx, path, busy_timeout)?;
         let stored: Option<String> = tx
             .query_row(
                 "SELECT value FROM meta WHERE key='embedding_dimension'",
@@ -272,9 +337,7 @@ impl Store {
     }
 
     pub fn schema_version(&self) -> Result<i64, MemoryError> {
-        self.conn
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .map_err(db)
+        user_version(&self.conn)
     }
 
     pub fn stored_model(&self) -> Result<Option<String>, MemoryError> {
