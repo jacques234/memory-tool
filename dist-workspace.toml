@@ -19,3 +19,9 @@ install-updater = false
 # downloads is built with /MD, so +crt-static fails to link (LNK1120).
 # Windows users need the VC++ 2015-2022 x64 runtime (see README).
 msvc-crt-static = false
+
+# The prebuilt onnxruntime that ort-sys downloads is built against glibc 2.38
+# and libstdc++ 13, so it fails to link on dist's default ubuntu-22.04 runner
+# (undefined __isoc23_strtol, basic_string::_M_replace_cold).
+[dist.github-custom-runners]
+x86_64-unknown-linux-gnu = "ubuntu-24.04"

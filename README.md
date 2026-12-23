@@ -26,6 +26,8 @@ memory-tool setup claude-code    # o: codex, kiro
 winget install Microsoft.VCRedist.2015+.x64
 ```
 
+**Requisito en Linux:** el binario necesita glibc 2.39 o superior y OpenSSL 3 (x86_64). Sirven Ubuntu 24.04, Debian 13 y Fedora 40 o posteriores; en Ubuntu 22.04 o Debian 12 no arranca. El límite lo pone la librería de ONNX Runtime que se enlaza dentro del ejecutable.
+
 ### Compilar desde el código fuente
 
 Con `cargo` (Rust 1.88 o superior):
@@ -37,6 +39,7 @@ memory-tool setup claude-code
 
 - Para instalar una versión concreta añade `--tag v<versión>`.
 - En Windows hacen falta las Build Tools de Visual Studio con la carga de trabajo "Desarrollo para el escritorio con C++" (MSVC y Windows SDK), además del runtime de Visual C++ de arriba.
+- En Linux hacen falta un compilador de C y C++, `pkg-config` y las cabeceras de OpenSSL (`sudo apt install build-essential pkg-config libssl-dev` en Debian y Ubuntu). Con una glibc anterior a la 2.38 (por ejemplo Ubuntu 22.04) la compilación falla al enlazar con símbolos sin definir como `__isoc23_strtol`.
 - **Reinstalar en Windows:** mientras un agente tiene una sesión abierta, Windows bloquea `memory-tool.exe` (el agente lo mantiene en marcha con `memory-tool mcp`) y `cargo install` o el instalador fallan al reemplazarlo. Cierra antes las sesiones de Claude Code, Codex y Kiro.
 
 ## Agentes soportados
