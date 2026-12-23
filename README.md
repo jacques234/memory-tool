@@ -1,163 +1,171 @@
 # memory-tool
 
-Memoria local de largo plazo para agentes de código (Claude Code, Codex, Kiro). Es un único ejecutable que habla MCP por stdio, guarda en SQLite y ejecuta los embeddings y el re-ranking en el propio proceso. Sin Docker, sin servidores, sin Ollama.
+[![CI](https://github.com/jacques234/memory-tool/actions/workflows/ci.yml/badge.svg)](https://github.com/jacques234/memory-tool/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/jacques234/memory-tool)](https://github.com/jacques234/memory-tool/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-## Instalación
+**English** · [Español](README.es.md)
 
-Dos comandos:
+Local long-term memory for coding agents (Claude Code, Codex, Kiro). It is a single executable that speaks MCP over stdio, stores everything in SQLite and runs the embeddings and the re-ranking in its own process. No Docker, no servers, no Ollama.
+
+The command-line messages and the instructions it installs for agents are currently in Spanish. Command names, arguments and the MCP tool descriptions are in English.
+
+## Installation
+
+Two commands:
 
 ```bash
-# 1. Instalar el binario (Windows PowerShell)
+# 1. Install the binary (Windows PowerShell)
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/jacques234/memory-tool/releases/latest/download/memory-tool-installer.ps1 | iex"
 # Linux (x86_64)
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/jacques234/memory-tool/releases/latest/download/memory-tool-installer.sh | sh
 
-# 2. Descargar los modelos y configurar tu agente
-memory-tool setup claude-code    # o: codex, kiro
+# 2. Download the models and configure your agent
+memory-tool setup claude-code    # or: codex, kiro
 ```
 
-`setup` descarga los modelos una sola vez (unos 432 MB) y después configura el agente. Al terminar, reinicia el agente para que cargue el servidor y compruébalo con `memory-tool doctor`.
+`setup` downloads the models once (about 432 MB) and then configures the agent. When it finishes, restart the agent so it loads the server, and check the result with `memory-tool doctor`.
 
-**Al actualizar desde una versión anterior:** antes de la primera ejecución de la versión nueva, cierra todas las sesiones de agentes (Claude Code, Codex, Kiro Crew) y copia `~/.memory-tool/memory.db` (y `memory.db-wal` / `memory.db-shm` si existen) como copia de seguridad. La base de datos se migra a un formato nuevo que las versiones anteriores no pueden leer correctamente.
+**When upgrading from an earlier version:** before the first run of the new version, close every agent session (Claude Code, Codex, Kiro Crew) and back up `~/.memory-tool/memory.db` (and `memory.db-wal` / `memory.db-shm` if they exist). The database is migrated to a new format that earlier versions cannot read correctly.
 
-**Requisito en Windows:** el binario usa el runtime de Visual C++ 2015-2022 (x64). Si no lo tienes instalado:
+**Windows requirement:** the binary uses the Visual C++ 2015-2022 runtime (x64). If you do not have it installed:
 
 ```powershell
 winget install Microsoft.VCRedist.2015+.x64
 ```
 
-**Requisito en Linux:** el binario necesita glibc 2.39 o superior y OpenSSL 3 (x86_64). Sirven Ubuntu 24.04, Debian 13 y Fedora 40 o posteriores; en Ubuntu 22.04 o Debian 12 no arranca. El límite lo pone la librería de ONNX Runtime que se enlaza dentro del ejecutable.
+**Linux requirement:** the binary needs glibc 2.39 or later and OpenSSL 3 (x86_64). Ubuntu 24.04, Debian 13 and Fedora 40 or later work; it does not start on Ubuntu 22.04 or Debian 12. The limit comes from the ONNX Runtime library that is linked into the executable.
 
-**macOS:** no hay binario publicado ni se prueba en esa plataforma.
+**macOS:** no binary is published and the platform is not tested.
 
-### Compilar desde el código fuente
+### Building from source
 
-Con `cargo` (Rust 1.88 o superior):
+With `cargo` (Rust 1.88 or later):
 
 ```bash
 cargo install --locked --git https://github.com/jacques234/memory-tool
 memory-tool setup claude-code
 ```
 
-- Para instalar una versión concreta añade `--tag v<versión>`.
-- En Windows hacen falta las Build Tools de Visual Studio con la carga de trabajo "Desarrollo para el escritorio con C++" (MSVC y Windows SDK), además del runtime de Visual C++ de arriba.
-- En Linux hacen falta un compilador de C y C++, `pkg-config` y las cabeceras de OpenSSL (`sudo apt install build-essential pkg-config libssl-dev` en Debian y Ubuntu). Con una glibc anterior a la 2.38 (por ejemplo Ubuntu 22.04) la compilación falla al enlazar con símbolos sin definir como `__isoc23_strtol`.
-- **Reinstalar en Windows:** mientras un agente tiene una sesión abierta, Windows bloquea `memory-tool.exe` (el agente lo mantiene en marcha con `memory-tool mcp`) y `cargo install` o el instalador fallan al reemplazarlo. Cierra antes las sesiones de Claude Code, Codex y Kiro.
+- To install a specific version add `--tag v<version>`.
+- On Windows you need the Visual Studio Build Tools with the "Desktop development with C++" workload (MSVC and the Windows SDK), plus the Visual C++ runtime above.
+- On Linux you need a C and C++ compiler, `pkg-config` and the OpenSSL headers (`sudo apt install build-essential pkg-config libssl-dev` on Debian and Ubuntu). With a glibc older than 2.38 (for example Ubuntu 22.04) the build fails at link time with undefined symbols such as `__isoc23_strtol`.
+- **Reinstalling on Windows:** while an agent has a session open, Windows locks `memory-tool.exe` (the agent keeps it running with `memory-tool mcp`), so `cargo install` and the installer fail to replace it. Close your Claude Code, Codex and Kiro sessions first.
 
-## Agentes soportados
+## Supported agents
 
-| Agente | Qué hace `setup` |
+| Agent | What `setup` does |
 |---|---|
-| `claude-code` | Si `claude` está en el `PATH`, ejecuta `claude mcp add --scope user`. Si no, fusiona `mcpServers.memory-tool` en `~/.claude.json`. Además añade el hook `hooks.SessionStart` en `~/.claude/settings.json` y el bloque de instrucciones en `~/.claude/CLAUDE.md`. |
-| `codex` | Si `codex` está en el `PATH`, ejecuta `codex mcp add`. Si no, edita `~/.codex/config.toml`. Además añade `[[hooks.SessionStart]]` en `~/.codex/config.toml` y el bloque de instrucciones en `~/.codex/AGENTS.md`. |
-| `kiro` | Fusiona la entrada en `~/.kiro/settings/mcp.json`, crea `~/.kiro/steering/memory-tool.md` solo si no existe e imprime los pasos para crear el hook en el panel de Crew. |
+| `claude-code` | If `claude` is on the `PATH`, runs `claude mcp add --scope user`. Otherwise merges `mcpServers.memory-tool` into `~/.claude.json`. It also adds the `hooks.SessionStart` hook to `~/.claude/settings.json` and the instructions block to `~/.claude/CLAUDE.md`. |
+| `codex` | If `codex` is on the `PATH`, runs `codex mcp add`. Otherwise edits `~/.codex/config.toml`. It also adds `[[hooks.SessionStart]]` to `~/.codex/config.toml` and the instructions block to `~/.codex/AGENTS.md`. |
+| `kiro` | Merges the entry into `~/.kiro/settings/mcp.json`, creates `~/.kiro/steering/memory-tool.md` only if it does not exist, and prints the steps to create the hook in the Crew panel. |
 
-`setup` nunca borra ni pisa otras entradas, guarda `<archivo>.bak` del original antes de modificarlo (solo la primera vez, para conservar el original) y no toca un archivo que no se puede interpretar. Escribe en un temporal y lo renombra sobre el original, así que el archivo nunca queda a medias. También descarga los modelos si faltan.
+`setup` never deletes or overwrites other entries, saves `<file>.bak` with the original before changing it (only the first time, so the original is kept) and does not touch a file it cannot parse. It writes to a temporary file and renames it over the original, so the file is never left half-written. It also downloads the models if they are missing.
 
-Claude Code reescribe `~/.claude.json` mientras está abierto y puede borrar la entrada recién añadida. Si `memory-tool doctor` no muestra `agente claude-code: configurado`, cierra Claude Code, vuelve a ejecutar `memory-tool setup claude-code` y ábrelo de nuevo.
+Claude Code rewrites `~/.claude.json` while it is open and can delete the entry that was just added. If `memory-tool doctor` does not show `agente claude-code: configurado` ("configured"), close Claude Code, run `memory-tool setup claude-code` again and reopen it.
 
-### Contexto al inicio de sesión
+### Context at session start
 
-Además del servidor MCP, `setup` instala dos cosas por agente para que cada sesión arranque sabiendo lo que ya se guardó:
+Besides the MCP server, `setup` installs two things per agent so that every session starts knowing what was already saved:
 
-- **Hook de inicio** que ejecuta `memory-tool context` y entrega el resultado al agente como contexto.
-- **Instrucciones** que le dicen cómo usar la memoria (buscar antes de trabajar, qué guardar y con qué `kind`, actualizar en vez de duplicar).
+- **A start hook** that runs `memory-tool context` and hands the result to the agent as context.
+- **Instructions** that tell it how to use the memory (search before working, what to save and with which `kind`, update instead of duplicating).
 
-| Agente | Hook | Instrucciones |
+| Agent | Hook | Instructions |
 |---|---|---|
-| `claude-code` | `hooks.SessionStart` en `~/.claude/settings.json` (matcher `startup\|resume\|clear\|compact`), añadido sin tocar tus otros hooks. | Bloque gestionado en `~/.claude/CLAUDE.md`. |
-| `codex` | `[[hooks.SessionStart]]` en `~/.codex/config.toml` (matcher `startup\|resume`). Codex pide aprobarlo una vez con `/hooks`; hasta entonces lo omite. | Bloque gestionado en `~/.codex/AGENTS.md`. Si tienes un `AGENTS.override.md`, tiene prioridad sobre `AGENTS.md`. |
-| `kiro` (Crew) | No se escribe: hay que crearlo en el panel de Crew (Agent Capabilities → Hooks → `AgentSpawn` → comando). `setup kiro` imprime los pasos exactos. | `~/.kiro/steering/memory-tool.md`, solo si no existe (si ya lo tienes, no se toca). |
+| `claude-code` | `hooks.SessionStart` in `~/.claude/settings.json` (matcher `startup\|resume\|clear\|compact`), added without touching your other hooks. | Managed block in `~/.claude/CLAUDE.md`. |
+| `codex` | `[[hooks.SessionStart]]` in `~/.codex/config.toml` (matcher `startup\|resume`). Codex asks you to approve it once with `/hooks`; until then it skips it. | Managed block in `~/.codex/AGENTS.md`. If you have an `AGENTS.override.md`, it takes priority over `AGENTS.md`. |
+| `kiro` (Crew) | Not written: you have to create it in the Crew panel (Agent Capabilities → Hooks → `AgentSpawn` → command). `setup kiro` prints the exact steps. | `~/.kiro/steering/memory-tool.md`, only if it does not exist (if you already have one, it is left alone). |
 
-El comando del hook es `memory-tool context` cuando el ejecutable está en el `PATH`. Si no, `setup` usa la ruta absoluta entre comillas (con `/`) y avisa: en PowerShell puede no funcionar, así que conviene instalarlo en el `PATH`.
+The hook command is `memory-tool context` when the executable is on the `PATH`. Otherwise `setup` uses the quoted absolute path (with `/`) and warns you: that form may not work in PowerShell, so it is better to install the binary on the `PATH`.
 
-Los bloques de instrucciones van entre `<!-- memory-tool:start -->` y `<!-- memory-tool:end -->`; repetir `setup` reemplaza solo lo de dentro. Si esos marcadores están mal formados o duplicados, `setup` se niega a tocar el archivo. `memory-tool doctor` informa de `hook <agente>` e `instrucciones <agente>` como avisos (nunca cambian el código de salida).
+The instruction blocks sit between `<!-- memory-tool:start -->` and `<!-- memory-tool:end -->`; running `setup` again replaces only what is inside. If those markers are malformed or duplicated, `setup` refuses to touch the file. `memory-tool doctor` reports `hook <agent>` and `instrucciones <agent>` ("instructions") as warnings, which never change the exit code.
 
-## Comandos
+## Commands
 
-- `memory-tool mcp`: servidor MCP por stdio (lo lanza el agente). Nunca descarga modelos.
-- `memory-tool setup <agente>`: descarga modelos, configura el agente e instala el hook y las instrucciones.
-- `memory-tool doctor [--download]`: comprueba la instalación (carpeta de datos, base de datos, FTS5, que el modelo de embeddings y el re-ranker cargan, agentes, hooks e instrucciones, `project_id`). Crea la carpeta de datos y la base de datos si faltan, pero solo descarga modelos con `--download`. Sale con error si algo falla; un aviso (por ejemplo, ningún agente configurado) no cuenta como fallo.
-- `memory-tool store "texto" [--project P] [--metadata '{"k":"v"}'] [--kind K] [--force]`: guarda una memoria (ver Tipos y Duplicados).
-- `memory-tool search "consulta" [--project P] [--limit N] [--kind K]`: busca memorias.
-- `memory-tool list [--project P | --all] [--kind K] [--limit N]`: lista memorias por fecha de actualización descendente (id corto, fecha, tipo, proyecto con `--all` y primera línea). Por defecto, el proyecto actual y 20 resultados. No carga modelos.
-- `memory-tool export <archivo> [--project P]`: exporta a JSON (todos los proyectos si no pasas `--project`). No carga modelos.
-- `memory-tool import <archivo>`: importa un archivo exportado. Necesita los modelos (recalcula los embeddings) y nunca los descarga. Imprime `importadas N, omitidas M`.
-- `memory-tool context [--project P]`: imprime las memorias del proyecto como contexto de inicio de sesión (lo usa el hook). No carga modelos y siempre sale con código 0: ante cualquier error escribe a stderr y deja stdout vacío.
+- `memory-tool mcp`: MCP server over stdio (the agent starts it). It never downloads models.
+- `memory-tool setup <agent>`: downloads the models, configures the agent and installs the hook and the instructions.
+- `memory-tool doctor [--download]`: checks the installation (data folder, database, FTS5, that the embedding model and the re-ranker load, agents, hooks and instructions, `project_id`). It creates the data folder and the database if they are missing, but only downloads models with `--download`. It exits with an error if something fails; a warning (for example, no agent configured) does not count as a failure.
+- `memory-tool store "text" [--project P] [--metadata '{"k":"v"}'] [--kind K] [--force]`: saves a memory (see Kinds and Duplicates).
+- `memory-tool search "query" [--project P] [--limit N] [--kind K]`: searches memories.
+- `memory-tool list [--project P | --all] [--kind K] [--limit N]`: lists memories by update date, newest first (short id, date, kind, project with `--all`, and first line). By default, the current project and 20 results. It does not load the models.
+- `memory-tool export <file> [--project P]`: exports to JSON (every project if you do not pass `--project`). It does not load the models.
+- `memory-tool import <file>`: imports an exported file. It needs the models (it recomputes the embeddings) and never downloads them. It prints `importadas N, omitidas M` ("imported N, skipped M").
+- `memory-tool context [--project P]`: prints the project's memories as session-start context (the hook uses it). It does not load the models and always exits with code 0: on any error it writes to stderr and leaves stdout empty.
 
-Herramientas MCP: `memory_store`, `memory_search`, `memory_update`, `memory_delete`.
+MCP tools: `memory_store`, `memory_search`, `memory_update`, `memory_delete`.
 
-### Tipos de memoria
+### Kinds of memory
 
-Cada memoria tiene un `kind` (por defecto `project`). Un valor fuera de la lista es un error.
+Every memory has a `kind` (`project` by default). A value outside this list is an error.
 
-| kind | Para |
+| kind | For |
 |---|---|
-| `project` | Hechos generales del proyecto (estructura, estado de una entrega). |
-| `decision` | Decisiones de diseño o arquitectura y su motivo. |
-| `gotcha` | Trampas: errores raros, órdenes que importan, variables que faltan. |
-| `command` | Comandos para compilar, probar o levantar. |
-| `preference` | Preferencias del usuario sobre el proyecto. |
+| `project` | General project facts (structure, delivery status). |
+| `decision` | Design or architecture decisions and their reason. |
+| `gotcha` | Traps: odd errors, order that matters, missing variables. |
+| `command` | Commands to build, test or run. |
+| `preference` | The user's preferences for the project. |
 
-Las bases de datos anteriores (v1) se migran solas al abrirlas; el `kind` sale de `metadata.type` si es un valor válido y, si no, es `project`. `memory_search` y `search` aceptan `kind` para filtrar.
+Older databases (v1) are migrated automatically when opened; the `kind` comes from `metadata.type` if it is a valid value and is `project` otherwise. `memory_search` and `search` accept `kind` as a filter.
 
-### Duplicados y actualización
+### Duplicates and updates
 
-Si guardas algo casi idéntico (similitud >= 0,94, calibrada con los modelos reales) a una memoria del mismo proyecto, `memory_store` no guarda y responde `stored: false` con `duplicate_of` (id, tipo, contenido y similitud) y un aviso. Si el hecho cambió, llama a `memory_update` con ese id (acepta `content`, `kind` y `metadata`; conserva `id` y fecha de creación). Si es otra cosa, repite con `force: true`. En la CLI, `store` imprime el aviso y sale con código 0; `--force` guarda igualmente.
+If you save something nearly identical (similarity >= 0.94, calibrated with the real models) to a memory of the same project, `memory_store` does not save it and answers `stored: false` with `duplicate_of` (id, kind, content and similarity) and a hint. If the fact changed, call `memory_update` with that id (it accepts `content`, `kind` and `metadata`, and keeps the `id` and the creation date). If it is something else, repeat the call with `force: true`. On the command line, `store` prints the hint and exits with code 0; `--force` saves anyway.
 
-### Exportar e importar
+### Export and import
 
-`export` escribe un JSON con `format: "memory-tool-export"`, `version: 1`, `exported_at` y la lista de memorias (`id`, `project_id`, `kind`, `content`, `metadata`, `created_at`, `updated_at`). No incluye embeddings, así que es portable entre versiones de modelo. `import` valida todo el archivo antes de escribir (otro `format`, una `version` mayor o un `kind` inválido abortan sin importar nada), conserva ids, fechas y tipos, y omite las memorias cuyo id ya existe o que repiten el mismo proyecto y contenido. No aplica la detección de duplicados semántica.
+`export` writes a JSON file with `format: "memory-tool-export"`, `version: 1`, `exported_at` and the list of memories (`id`, `project_id`, `kind`, `content`, `metadata`, `created_at`, `updated_at`). It does not include embeddings, so it is portable across model versions. `import` validates the whole file before writing (a different `format`, a higher `version` or an invalid `kind` abort without importing anything), keeps ids, dates and kinds, and skips memories whose id already exists or that repeat the same project and content. It does not apply the semantic duplicate detection.
 
-### Contexto de inicio (`context`)
+### Session-start context (`context`)
 
-Imprime un encabezado y las memorias del proyecto por prioridad de tipo (`decision`, `preference`, `command`, `gotcha`, `project`) y, dentro de cada tipo, de más reciente a más antigua, hasta un presupuesto de 4000 caracteres; lo que no cabe se resume en una línea `(+N memorias más: ...)`. El proyecto sale de `--project`; si no, del campo `cwd` del JSON que el hook recibe por stdin; si no, de `MEMORY_TOOL_PROJECT` o del directorio actual. Si no hay base de datos, proyecto o memorias, no imprime nada.
+It prints a header and the project's memories by kind priority (`decision`, `preference`, `command`, `gotcha`, `project`) and, within each kind, from newest to oldest, up to a budget of 4000 characters; what does not fit is summarized in one line, `(+N memorias más: ...)` ("+N more memories"). The project comes from `--project`; otherwise from the `cwd` field of the JSON the hook receives on stdin; otherwise from `MEMORY_TOOL_PROJECT` or the current directory. If there is no database, project or memories, it prints nothing.
 
-## Datos
+## Data
 
-Todo vive en `~/.memory-tool/`: `memory.db` (SQLite) y `models/`. Define `MEMORY_TOOL_HOME` para usar otra carpeta.
+Everything lives in `~/.memory-tool/`: `memory.db` (SQLite) and `models/`. Set `MEMORY_TOOL_HOME` to use another folder.
 
 ## project_id
 
-Cada memoria pertenece a un proyecto. Se resuelve así: argumento explícito, luego la variable `MEMORY_TOOL_PROJECT`, luego el nombre de la carpeta que contiene el `.git` más cercano al directorio actual. Si nada aplica, la herramienta devuelve un error pidiendo el `project_id`.
+Every memory belongs to a project. It is resolved in this order: the explicit argument, then the `MEMORY_TOOL_PROJECT` variable, then the name of the folder that contains the `.git` closest to the current directory. If none applies, the tool returns an error asking for the `project_id`.
 
-## Modelos y recursos
+## Models and resources
 
-Cuantizados a int8, con revisiones fijadas a un commit concreto de Hugging Face:
+Quantized to int8, with revisions pinned to a specific Hugging Face commit:
 
-- Embeddings: `Xenova/multilingual-e5-small` (`onnx/model_quantized.onnx`), 384 dimensiones.
+- Embeddings: `Xenova/multilingual-e5-small` (`onnx/model_quantized.onnx`), 384 dimensions.
 - Re-ranker: `jinaai/jina-reranker-v2-base-multilingual` (`onnx/model_quantized.onnx`).
 
-Descarga total: unos 432 MB (una sola vez). Pico de RAM durante una búsqueda: unos 1,1 GB. Un `search` desde la CLI tarda unos 4 s porque carga los modelos; en modo `mcp` los modelos quedan cargados y las búsquedas siguientes son rápidas.
+Total download: about 432 MB (once). Peak RAM during a search: about 1.1 GB. A `search` from the command line takes about 4 s because it loads the models; in `mcp` mode the models stay loaded and later searches are fast.
 
-## Limitación conocida
+## Known limitation
 
-Las memorias cuyo texto contiene un marcador de decisión descartada (por ejemplo "descartamos", "se descartó", "no usaremos"; lista completa en `src/services/ranking.rs`) se ocultan de los resultados salvo que la consulta también hable de descartar.
+Memories whose text contains a discarded-decision marker are hidden from the results unless the query also talks about discarding. The markers are Spanish phrases such as "descartamos", "se descartó" and "no usaremos" ("we discarded", "it was discarded", "we will not use"); the full list is in `src/services/ranking.rs`.
 
-## Desarrollo
+## Development
 
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-# Con los modelos presentes (usa MEMORY_TOOL_HOME para reutilizar los descargados):
-cargo test --release --test benchmark -- --ignored   # 8 escenarios RAG
-cargo test --release -- --ignored   # incluye el benchmark y la calibración de duplicados
+# With the models present (use MEMORY_TOOL_HOME to reuse the downloaded ones):
+cargo test --release --test benchmark -- --ignored   # 8 RAG scenarios
+cargo test --release -- --ignored   # includes the benchmark and the duplicate calibration
 ```
 
-## Desinstalar
+## Uninstalling
 
-Cierra antes las sesiones de los agentes (en Windows el binario está bloqueado mientras se usa).
+Close your agent sessions first (on Windows the binary is locked while it is in use).
 
-1. Quita la entrada `memory-tool` de cada agente que configuraste:
-   - **Claude Code:** `claude mcp remove memory-tool --scope user`. Si no tienes la CLI `claude`, con Claude Code cerrado borra la clave `"memory-tool"` dentro de `"mcpServers"` en `~/.claude.json`.
-   - **Codex:** `codex mcp remove memory-tool`, o borra la tabla `[mcp_servers.memory-tool]` de `~/.codex/config.toml`.
-   - **Kiro:** borra la clave `"memory-tool"` dentro de `"mcpServers"` en `~/.kiro/settings/mcp.json`.
-2. Quita el hook y las instrucciones de inicio de sesión:
-   - **Claude Code:** en `~/.claude/settings.json`, borra de `hooks.SessionStart` el grupo cuyo comando es `memory-tool context` o la forma con ruta absoluta `"<ruta>/memory-tool.exe" context` (deja los demás). En `~/.claude/CLAUDE.md`, borra el bloque entre `<!-- memory-tool:start -->` y `<!-- memory-tool:end -->`, marcadores incluidos.
-   - **Codex:** en `~/.codex/config.toml`, borra el `[[hooks.SessionStart]]` cuyo comando es `memory-tool context` o la forma con ruta absoluta `"<ruta>/memory-tool.exe" context`. En `~/.codex/AGENTS.md`, borra el bloque entre los mismos marcadores.
-   - **Kiro Crew:** borra el hook `AgentSpawn` en el panel de Crew (Agent Capabilities → Hooks) y, si quieres, `~/.kiro/steering/memory-tool.md` (`setup` solo lo crea si no existía).
-3. Borra el binario: `~/.cargo/bin/memory-tool` (`memory-tool.exe` en Windows), o `cargo uninstall memory-tool` si lo instalaste con `cargo`.
-4. Borra la carpeta de datos `~/.memory-tool` (o la de `MEMORY_TOOL_HOME`): contiene `memory.db` y los modelos.
-5. Si tenías definida `HF_HOME`, los modelos están en esa caché de Hugging Face y no en `~/.memory-tool/models`. Borra solo sus carpetas `models--Xenova--multilingual-e5-small`, `models--intfloat--multilingual-e5-small` y `models--jinaai--jina-reranker-v2-base-multilingual`; el resto puede ser de otras herramientas.
-6. `setup` dejó una copia del archivo original de cada agente que editó directamente: `~/.claude.json.bak`, `~/.claude/settings.json.bak`, `~/.claude/CLAUDE.md.bak`, `~/.codex/config.toml.bak`, `~/.codex/AGENTS.md.bak` o `~/.kiro/settings/mcp.json.bak`. Bórralas cuando ya no las necesites (no las restaures encima: pueden ser antiguas).
+1. Remove the `memory-tool` entry from each agent you configured:
+   - **Claude Code:** `claude mcp remove memory-tool --scope user`. If you do not have the `claude` CLI, close Claude Code and delete the `"memory-tool"` key inside `"mcpServers"` in `~/.claude.json`.
+   - **Codex:** `codex mcp remove memory-tool`, or delete the `[mcp_servers.memory-tool]` table from `~/.codex/config.toml`.
+   - **Kiro:** delete the `"memory-tool"` key inside `"mcpServers"` in `~/.kiro/settings/mcp.json`.
+2. Remove the session-start hook and the instructions:
+   - **Claude Code:** in `~/.claude/settings.json`, delete from `hooks.SessionStart` the group whose command is `memory-tool context` or the absolute-path form `"<path>/memory-tool.exe" context` (leave the others). In `~/.claude/CLAUDE.md`, delete the block between `<!-- memory-tool:start -->` and `<!-- memory-tool:end -->`, markers included.
+   - **Codex:** in `~/.codex/config.toml`, delete the `[[hooks.SessionStart]]` whose command is `memory-tool context` or the absolute-path form `"<path>/memory-tool.exe" context`. In `~/.codex/AGENTS.md`, delete the block between the same markers.
+   - **Kiro Crew:** delete the `AgentSpawn` hook in the Crew panel (Agent Capabilities → Hooks) and, if you want, `~/.kiro/steering/memory-tool.md` (`setup` only creates it if it did not exist).
+3. Delete the binary: `~/.cargo/bin/memory-tool` (`memory-tool.exe` on Windows), or `cargo uninstall memory-tool` if you installed it with `cargo`.
+4. Delete the data folder `~/.memory-tool` (or the one in `MEMORY_TOOL_HOME`): it holds `memory.db` and the models.
+5. If you had `HF_HOME` set, the models are in that Hugging Face cache and not in `~/.memory-tool/models`. Delete only its `models--Xenova--multilingual-e5-small`, `models--intfloat--multilingual-e5-small` and `models--jinaai--jina-reranker-v2-base-multilingual` folders; the rest may belong to other tools.
+6. `setup` left a copy of the original of each agent file it edited directly: `~/.claude.json.bak`, `~/.claude/settings.json.bak`, `~/.claude/CLAUDE.md.bak`, `~/.codex/config.toml.bak`, `~/.codex/AGENTS.md.bak` or `~/.kiro/settings/mcp.json.bak`. Delete them when you no longer need them (do not restore them over the current files: they may be old).
