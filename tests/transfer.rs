@@ -1,9 +1,11 @@
 mod common;
 
 use common::{memory, service, TestError};
-use memory_tool::domain::models::{Kind, Memory};
+use memory_tool::domain::models::{Kind, Memory, Status};
 use memory_tool::infrastructure::store::{ListFilter, Store};
-use memory_tool::services::transfer::{export, import, parse_export, EXPORT_FORMAT};
+use memory_tool::services::transfer::{
+    export, import, parse_export, EXPORT_FORMAT, EXPORT_VERSION,
+};
 use serde_json::json;
 use std::time::Duration;
 
@@ -79,7 +81,7 @@ fn invalid_import_writes_nothing() -> Result<(), TestError> {
     let mut bad_format = base.clone();
     bad_format["format"] = json!("otro");
     let mut bad_version = base.clone();
-    bad_version["version"] = json!(2);
+    bad_version["version"] = json!(3);
     let mut empty_content = base.clone();
     empty_content["memories"][1]["content"] = json!("");
     for bad in [bad_kind, bad_format, bad_version, empty_content] {
@@ -90,4 +92,73 @@ fn invalid_import_writes_nothing() -> Result<(), TestError> {
     }
     assert!(parse_export("no es json").is_err());
     Ok(())
+}
+
+/// Store with one active memory, the one it replaced, a rejected one and one in the trash.
+fn with_history() -> Result<(tempfile::TempDir, Store, [Memory; 4]), TestError> {
+    let (dir, mut store) = common::temp_store("test-hash", 4)?;
+    let chunk = |m: &Memory| vec![(m.content.clone(), vec![1.0, 0.0, 0.0, 0.0])];
+    let old = memory("p1", "la cola usa sqs", json!({}));
+    store.insert_memory(&old, &chunk(&old))?;
+    let new = memory("p1", "la cola usa kafka", json!({}));
+    store.insert_superseding(&new, &chunk(&new), &old.id)?;
+    let mut rejected = memory("p1", "evaluamos rabbit y no va", json!({}));
+    rejected.rejected = true;
+    store.insert_memory(&rejected, &chunk(&rejected))?;
+    let mut trashed = memory("p1", "nota tirada", json!({}));
+    trashed.status = Status::Deleted;
+    trashed.deleted_at = Some(chrono::Utc::now().to_rfc3339());
+    store.insert_memory(&trashed, &chunk(&trashed))?;
+    Ok((dir, store, [old, new, rejected, trashed]))
+}
+
+#[test]
+fn export_keeps_the_history_and_leaves_the_trash_out() -> Result<(), TestError> {
+    let (_d, store, [old, new, rejected, trashed]) = with_history()?;
+    let file = export(&store, None)?;
+    assert_eq!(file.version, EXPORT_VERSION);
+    let ids: Vec<&str> = file.memories.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids.len(), 3);
+    assert!(!ids.contains(&trashed.id.as_str()));
+
+    let text = serde_json::to_string_pretty(&file)?;
+    let (dir, mut svc) = service(None)?;
+    let report = import(&mut svc, parse_export(&text)?)?;
+    assert_eq!((report.imported, report.skipped), (3, 0));
+
+    let path = dir.path().join("nested").join("memory.db");
+    let target = Store::open_existing(&path, Duration::from_secs(5))?.ok_or("no db")?;
+    let imported_old = target.get_memory(&old.id)?.ok_or("old")?;
+    assert_eq!(imported_old.status, Status::Superseded);
+    assert_eq!(imported_old.superseded_by.as_deref(), Some(new.id.as_str()));
+    assert_eq!(
+        target.get_memory(&new.id)?.ok_or("new")?.status,
+        Status::Active
+    );
+    assert!(target.get_memory(&rejected.id)?.ok_or("rejected")?.rejected);
+    Ok(())
+}
+
+#[test]
+fn files_exported_before_the_lifecycle_import_as_active() -> Result<(), TestError> {
+    let text = json!({
+        "format": EXPORT_FORMAT,
+        "version": 1,
+        "exported_at": "2026-01-01T00:00:00+00:00",
+        "memories": [{
+            "id": "m1", "project_id": "p", "kind": "decision", "content": "x",
+            "metadata": {}, "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00"
+        }]
+    })
+    .to_string();
+    let file = parse_export(&text)?;
+    assert_eq!(file.memories[0].status, Status::Active);
+    assert!(!file.memories[0].rejected);
+    Ok(())
+}
+
+#[test]
+fn the_export_format_version_reflects_the_new_fields() {
+    assert_eq!(EXPORT_VERSION, 2);
 }

@@ -127,6 +127,7 @@ fn test_store_then_search_roundtrip() -> Result<(), TestError> {
             "kind",
             "metadata",
             "project_id",
+            "status",
             "stored",
             "updated_at"
         ]
@@ -313,7 +314,7 @@ fn test_run_stdio_survives_invalid_utf8_line() -> Result<(), TestError> {
 }
 
 #[test]
-fn test_delete_schema_only_takes_id() -> Result<(), TestError> {
+fn delete_schema_takes_id_and_permanent() -> Result<(), TestError> {
     let (_dir, mut server) = server()?;
     let response = call(
         &mut server,
@@ -326,7 +327,7 @@ fn test_delete_schema_only_takes_id() -> Result<(), TestError> {
         .ok_or("properties must be an object")?
         .keys()
         .collect();
-    assert_eq!(properties, ["id"]);
+    assert_eq!(properties, ["id", "permanent"]);
     Ok(())
 }
 
@@ -372,7 +373,7 @@ fn tools_list_has_update_and_kind() -> Result<(), TestError> {
     }
     assert_eq!(
         update["description"],
-        "Update an existing memory by id. Use it when a fact changed instead of deleting and storing again."
+        "Edit an existing memory by id: fix its text, kind or metadata, flag it as rejected, or restore it. When the fact itself changed, use memory_store with supersedes so the old version is kept as history."
     );
     Ok(())
 }
@@ -409,7 +410,7 @@ fn store_reports_duplicate() -> Result<(), TestError> {
     assert!(body["duplicate_of"]["similarity"].is_number());
     assert_eq!(
         body["hint"],
-        "Ya existe una memoria muy parecida. Si el hecho cambió, usa memory_update con ese id; si es distinta, vuelve a llamar con force: true."
+        "Ya existe una memoria muy parecida. Si el hecho cambió, vuelve a guardar con supersedes y ese id para reemplazarla; si solo corriges el texto, usa memory_update; si es distinta, vuelve a llamar con force: true."
     );
     let mut forced = args;
     forced["force"] = json!(true);
@@ -484,5 +485,175 @@ fn search_results_have_kind_and_updated_at() -> Result<(), TestError> {
     )?)?;
     assert_eq!(found["results"][0]["kind"], "gotcha");
     assert!(found["results"][0]["updated_at"].is_string());
+    Ok(())
+}
+
+fn property_names(tool: &Value) -> Result<Vec<String>, TestError> {
+    Ok(tool["inputSchema"]["properties"]
+        .as_object()
+        .ok_or("properties must be an object")?
+        .keys()
+        .cloned()
+        .collect())
+}
+
+#[test]
+fn tools_list_describes_the_lifecycle_arguments() -> Result<(), TestError> {
+    let (_dir, mut server) = server()?;
+    let tools = tools_list(&mut server)?;
+    let has = |index: usize, name: &str| -> Result<bool, TestError> {
+        Ok(property_names(&tools[index])?.iter().any(|p| p == name))
+    };
+    assert!(has(0, "supersedes")?);
+    assert!(has(0, "rejected")?);
+    assert!(has(1, "include_superseded")?);
+    assert!(has(3, "rejected")?);
+    assert!(has(3, "restore")?);
+    Ok(())
+}
+
+#[test]
+fn store_with_supersedes_replaces_the_old_memory() -> Result<(), TestError> {
+    let (_dir, mut server) = server()?;
+    let old = body_of(&tool_call(
+        &mut server,
+        "memory_store",
+        json!({"project_id": "p", "content": "the payments queue uses sqs"}),
+    )?)?;
+    assert_eq!(old["status"], "active");
+    let short: String = old["id"].as_str().ok_or("id")?.chars().take(8).collect();
+    let new = body_of(&tool_call(
+        &mut server,
+        "memory_store",
+        json!({"project_id": "p", "content": "the payments queue moved to kafka", "supersedes": short}),
+    )?)?;
+    assert_eq!(new["stored"], true);
+    assert_eq!(new["supersedes"], old["id"]);
+
+    let found = body_of(&tool_call(
+        &mut server,
+        "memory_search",
+        json!({"project_id": "p", "query": "payments queue"}),
+    )?)?;
+    let ids: Vec<&Value> = found["results"]
+        .as_array()
+        .ok_or("results")?
+        .iter()
+        .map(|r| &r["id"])
+        .collect();
+    assert_eq!(ids, vec![&new["id"]]);
+
+    let history = body_of(&tool_call(
+        &mut server,
+        "memory_search",
+        json!({"project_id": "p", "query": "payments queue", "include_superseded": true}),
+    )?)?;
+    let replaced = history["results"]
+        .as_array()
+        .ok_or("results")?
+        .iter()
+        .find(|r| r["id"] == old["id"])
+        .ok_or("the replaced memory must show up in the history")?;
+    assert_eq!(replaced["status"], "superseded");
+    assert_eq!(replaced["superseded_by"], new["id"]);
+    Ok(())
+}
+
+#[test]
+fn supersedes_an_unknown_memory_is_a_tool_error() -> Result<(), TestError> {
+    let (_dir, mut server) = server()?;
+    let response = tool_call(
+        &mut server,
+        "memory_store",
+        json!({"project_id": "p", "content": "anything", "supersedes": "no-such-id"}),
+    )?;
+    assert_eq!(response["result"]["isError"], true);
+    Ok(())
+}
+
+#[test]
+fn rejected_is_stored_and_shown_only_when_true() -> Result<(), TestError> {
+    let (_dir, mut server) = server()?;
+    let plain = body_of(&tool_call(
+        &mut server,
+        "memory_store",
+        json!({"project_id": "p", "content": "the payments queue uses sqs"}),
+    )?)?;
+    assert!(plain.get("rejected").is_none());
+    let rejected = body_of(&tool_call(
+        &mut server,
+        "memory_store",
+        json!({"project_id": "p", "content": "kafka was evaluated for the payments queue", "rejected": true}),
+    )?)?;
+    assert_eq!(rejected["rejected"], true);
+
+    let found = body_of(&tool_call(
+        &mut server,
+        "memory_search",
+        json!({"project_id": "p", "query": "payments queue"}),
+    )?)?;
+    let results = found["results"].as_array().ok_or("results")?;
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["id"], plain["id"]);
+    assert_eq!(results[1]["rejected"], true);
+
+    let cleared = body_of(&tool_call(
+        &mut server,
+        "memory_update",
+        json!({"id": rejected["id"], "rejected": false}),
+    )?)?;
+    assert!(cleared.get("rejected").is_none());
+    Ok(())
+}
+
+#[test]
+fn delete_sends_to_the_trash_and_update_restores() -> Result<(), TestError> {
+    let (_dir, mut server) = server()?;
+    let stored = body_of(&tool_call(
+        &mut server,
+        "memory_store",
+        json!({"project_id": "p", "content": "alpha deploy guide"}),
+    )?)?;
+    let search = json!({"project_id": "p", "query": "alpha deploy guide"});
+    let deleted = body_of(&tool_call(
+        &mut server,
+        "memory_delete",
+        json!({"id": stored["id"]}),
+    )?)?;
+    assert_eq!(deleted, json!({"deleted": true}));
+    let found = body_of(&tool_call(&mut server, "memory_search", search.clone())?)?;
+    assert_eq!(found["results"], json!([]));
+
+    let restored = body_of(&tool_call(
+        &mut server,
+        "memory_update",
+        json!({"id": stored["id"], "restore": true}),
+    )?)?;
+    assert_eq!(restored["status"], "active");
+    let found = body_of(&tool_call(&mut server, "memory_search", search)?)?;
+    assert_eq!(found["results"][0]["id"], stored["id"]);
+    Ok(())
+}
+
+#[test]
+fn permanent_delete_cannot_be_restored() -> Result<(), TestError> {
+    let (_dir, mut server) = server()?;
+    let stored = body_of(&tool_call(
+        &mut server,
+        "memory_store",
+        json!({"project_id": "p", "content": "a secret that slipped in"}),
+    )?)?;
+    let deleted = body_of(&tool_call(
+        &mut server,
+        "memory_delete",
+        json!({"id": stored["id"], "permanent": true}),
+    )?)?;
+    assert_eq!(deleted, json!({"deleted": true}));
+    let restore = tool_call(
+        &mut server,
+        "memory_update",
+        json!({"id": stored["id"], "restore": true}),
+    )?;
+    assert_eq!(restore["result"]["isError"], true);
     Ok(())
 }

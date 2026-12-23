@@ -111,12 +111,24 @@ fn put(
     content: &str,
     metadata: Option<Value>,
 ) -> Result<Memory, TestError> {
+    put_flagged(service, project, content, metadata, false)
+}
+
+fn put_flagged(
+    service: &mut MemoryService,
+    project: &str,
+    content: &str,
+    metadata: Option<Value>,
+    rejected: bool,
+) -> Result<Memory, TestError> {
     let outcome = service.store(NewMemory {
         project_id: project,
         content,
         kind: Kind::Project,
         metadata,
         force: true,
+        supersedes: None,
+        rejected,
     })?;
     match outcome {
         StoreOutcome::Stored(memory) => Ok(memory),
@@ -157,11 +169,13 @@ fn bench() -> Result<Bench, TestError> {
         DOC1,
         Some(prod_messaging("accepted")),
     )?;
-    put(
+    // The agent flags a turned-down proposal when it stores it.
+    put_flagged(
         &mut service,
         PROJECT,
         DOC2,
         Some(prod_messaging("discarded")),
+        true,
     )?;
     let postmortem = put(
         &mut service,
@@ -190,6 +204,8 @@ fn bench() -> Result<Bench, TestError> {
             kind: Kind::Project,
             metadata: Some(backups.clone()),
             force: true,
+            supersedes: None,
+            rejected: false,
         },
         Utc::now() - Duration::days(90),
     )?;
@@ -216,6 +232,7 @@ fn search(
         &SearchFilter {
             metadata,
             kind: None,
+            ..Default::default()
         },
     )?;
     let mode = if use_reranker() {
@@ -246,13 +263,19 @@ fn s1_negation_trap_top1() -> Result<(), TestError> {
 
 #[test]
 #[ignore]
-fn s2_discarded_decision_filtered() -> Result<(), TestError> {
+fn s2_rejected_decision_is_labelled_and_last() -> Result<(), TestError> {
     let b = bench()?;
     let hits = search(&b, "2", QUEUE_QUERY, 5, None)?;
     assert!(!hits.is_empty(), "sin resultados");
+    assert!(hits[0].memory.content.contains("AWS SQS FIFO"));
+    let first_rejected = hits.iter().position(|h| h.memory.rejected);
+    if let Some(first) = first_rejected {
+        assert!(hits[first..].iter().all(|h| h.memory.rejected));
+    }
     assert!(hits
         .iter()
-        .all(|h| !h.memory.content.contains("descartamos usar Kafka")));
+        .filter(|h| h.memory.content.contains("descartamos usar Kafka"))
+        .all(|h| h.memory.rejected));
     Ok(())
 }
 

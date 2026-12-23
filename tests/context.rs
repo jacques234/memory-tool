@@ -20,6 +20,7 @@ fn mem(id: &str, kind: Kind, content: &str, updated: &str) -> Memory {
         metadata: json!({}),
         created_at: updated.to_string(),
         updated_at: updated.to_string(),
+        ..Default::default()
     }
 }
 
@@ -241,4 +242,74 @@ fn context_never_fails() -> TestResult {
         started.elapsed()
     );
     Ok(())
+}
+
+#[test]
+fn context_only_shows_active_memories() -> TestResult {
+    use memory_tool::domain::models::Status;
+    let home = tempfile::tempdir()?;
+    {
+        let mut store = Store::open(
+            &db_path(home.path()),
+            EMBEDDING_MODEL_ID,
+            EMBEDDING_DIMENSION,
+        )?;
+        let mut v = vec![0.0_f32; EMBEDDING_DIMENSION];
+        v[0] = 1.0;
+        for (id, content, status) in [
+            ("aaaaaaaa0001", "la cola usa kafka", Status::Active),
+            ("bbbbbbbb0002", "la cola usa sqs", Status::Superseded),
+            ("cccccccc0003", "nota tirada", Status::Deleted),
+        ] {
+            let mut m = mem(id, Kind::Decision, content, "2026-01-02T03:04:05Z");
+            m.project_id = "demo".into();
+            m.status = status;
+            if status == Status::Deleted {
+                m.deleted_at = Some(chrono::Utc::now().to_rfc3339());
+            }
+            store.insert_memory(&m, &[(content.to_string(), v.clone())])?;
+        }
+    }
+    let output = command(home.path())
+        .args(["context", "--project", "demo"])
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    let out = String::from_utf8(output.stdout)?;
+    assert!(out.contains("la cola usa kafka"), "{out}");
+    assert!(!out.contains("la cola usa sqs"), "{out}");
+    assert!(!out.contains("nota tirada"), "{out}");
+    Ok(())
+}
+
+#[test]
+fn rejected_alternatives_are_labelled_and_go_after_the_accepted_ones() {
+    let mut rejected = mem(
+        "aaaaaaaa0001",
+        Kind::Decision,
+        "Evaluamos Kafka y no va.",
+        "2026-03-01T00:00:00Z",
+    );
+    rejected.rejected = true;
+    let accepted = mem(
+        "bbbbbbbb0002",
+        Kind::Decision,
+        "La cola usa SQS.",
+        "2026-01-01T00:00:00Z",
+    );
+    let command = mem(
+        "cccccccc0003",
+        Kind::Command,
+        "cargo test",
+        "2026-02-01T00:00:00Z",
+    );
+    let out = render_context("p", &[rejected, accepted, command], CONTEXT_BUDGET);
+    let lines: Vec<&str> = out.lines().filter(|l| l.starts_with("- [")).collect();
+    assert_eq!(
+        lines,
+        [
+            "- [bbbbbbbb] La cola usa SQS. (2026-01-01)",
+            "- [aaaaaaaa] (rechazada) Evaluamos Kafka y no va. (2026-03-01)",
+            "- [cccccccc] cargo test (2026-02-01)",
+        ]
+    );
 }

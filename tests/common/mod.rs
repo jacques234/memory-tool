@@ -25,6 +25,7 @@ pub fn memory(project: &str, content: &str, metadata: Value) -> Memory {
         metadata,
         created_at: now.clone(),
         updated_at: now,
+        ..Default::default()
     }
 }
 

@@ -10,9 +10,11 @@ use std::path::Path;
 
 const DEFAULT_LIMIT: usize = 10;
 const DUPLICATE_PREVIEW_CHARS: usize = 300;
-const DUPLICATE_HINT: &str = "Ya existe una memoria muy parecida. Si el hecho cambió, usa memory_update con ese id; si es distinta, vuelve a llamar con force: true.";
+const DUPLICATE_HINT: &str = "Ya existe una memoria muy parecida. Si el hecho cambió, vuelve a guardar con supersedes y ese id para reemplazarla; si solo corriges el texto, usa memory_update; si es distinta, vuelve a llamar con force: true.";
 
-const STORE_DESCRIPTION: &str = "Store a piece of long-term memory for a project. The text is embedded locally and saved so it can be recalled later with memory_search. Choose a kind (default project):\n- project: General project facts (structure, delivery status).\n- decision: Design or architecture decisions and their reason.\n- gotcha: Traps: odd errors, order that matters, missing variables.\n- command: Commands to build, test or run.\n- preference: The user's preferences for this project.\nIf the result has stored: false, a very similar memory already exists: call memory_update with the returned duplicate_of.id if the fact changed, or call memory_store again with force: true if it is a different memory.";
+const STORE_DESCRIPTION: &str = "Store a piece of long-term memory for a project. The text is embedded locally and saved so it can be recalled later with memory_search. Choose a kind (default project):\n- project: General project facts (structure, delivery status).\n- decision: Design or architecture decisions and their reason.\n- gotcha: Traps: odd errors, order that matters, missing variables.\n- command: Commands to build, test or run.\n- preference: The user's preferences for this project.\nWhen a fact changed, store the new one with supersedes set to the id of the old memory: the old one is kept as history and stops showing up. If the result has stored: false, a very similar memory already exists: store again with supersedes set to the returned duplicate_of.id if the fact changed, call memory_update with that id if you are only fixing its text, or store again with force: true if it is a different memory.";
+
+const ID_DESCRIPTION_SUFFIX: &str = " Its first 8 characters are enough.";
 
 const PROJECT_ID_DESCRIPTION: &str = "Repository or project name. Always pass it; if omitted it is inferred from the git repository the server runs in, and the call fails if that is not possible.";
 
@@ -28,6 +30,8 @@ struct StoreArguments {
     kind: Option<String>,
     force: Option<bool>,
     metadata: Option<Value>,
+    supersedes: Option<String>,
+    rejected: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -37,11 +41,13 @@ struct SearchArguments {
     limit: Option<i64>,
     kind: Option<String>,
     metadata: Option<Value>,
+    include_superseded: Option<bool>,
 }
 
 #[derive(Deserialize)]
 struct DeleteArguments {
     id: String,
+    permanent: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -50,6 +56,8 @@ struct UpdateArguments {
     content: Option<String>,
     kind: Option<String>,
     metadata: Option<Value>,
+    rejected: Option<bool>,
+    restore: Option<bool>,
 }
 
 /// Tool definitions returned by `tools/list`.
@@ -81,6 +89,16 @@ pub fn definitions() -> Value {
                         "type": "boolean",
                         "default": false,
                         "description": "Store even if a very similar memory already exists."
+                    },
+                    "supersedes": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": format!("Id of the active memory of this project that this one replaces because the fact changed. The old memory is kept as history and no longer returned by default.{ID_DESCRIPTION_SUFFIX}")
+                    },
+                    "rejected": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Set to true when the memory records an alternative that was considered and turned down (what not to do). Search returns such memories labelled and after the accepted ones."
                     }
                 },
                 "required": ["content"]
@@ -89,7 +107,7 @@ pub fn definitions() -> Value {
         {
             "name": "memory_search",
             "title": "Search memory",
-            "description": "Semantic and keyword search over a project's stored memories. Returns the most relevant memories first.",
+            "description": "Semantic and keyword search over a project's stored memories. Returns the most relevant memories first. Only active memories are searched; results with rejected: true are alternatives that were turned down.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -113,7 +131,12 @@ pub fn definitions() -> Value {
                         "type": "object",
                         "description": "Optional JSON object; only memories whose metadata contains it are returned."
                     },
-                    "kind": kind_schema("Optional; only memories of this kind are returned.")
+                    "kind": kind_schema("Optional; only memories of this kind are returned."),
+                    "include_superseded": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Also return memories that were replaced by a newer one (status: superseded, with superseded_by). Use it to see how a fact changed over time."
+                    }
                 },
                 "required": ["query"]
             }
@@ -121,14 +144,19 @@ pub fn definitions() -> Value {
         {
             "name": "memory_delete",
             "title": "Delete memory",
-            "description": "Delete a stored memory by its id.",
+            "description": "Send a memory to the trash by its id. It stops showing up, can be brought back with memory_update restore: true, and is erased after 30 days. To replace a fact that changed, use memory_store with supersedes instead.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Id of the memory to delete."
+                        "description": format!("Id of the memory to delete.{ID_DESCRIPTION_SUFFIX}")
+                    },
+                    "permanent": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Erase it now instead of sending it to the trash. Only for something that should never have been stored, such as a secret."
                     }
                 },
                 "required": ["id"]
@@ -137,14 +165,14 @@ pub fn definitions() -> Value {
         {
             "name": "memory_update",
             "title": "Update memory",
-            "description": "Update an existing memory by id. Use it when a fact changed instead of deleting and storing again.",
+            "description": "Edit an existing memory by id: fix its text, kind or metadata, flag it as rejected, or restore it. When the fact itself changed, use memory_store with supersedes so the old version is kept as history.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Id of the memory to update."
+                        "description": format!("Id of the memory to update.{ID_DESCRIPTION_SUFFIX}")
                     },
                     "content": {
                         "type": "string",
@@ -155,6 +183,15 @@ pub fn definitions() -> Value {
                     "metadata": {
                         "type": "object",
                         "description": "New JSON object replacing the memory metadata."
+                    },
+                    "rejected": {
+                        "type": "boolean",
+                        "description": "Whether the memory records an alternative that was turned down."
+                    },
+                    "restore": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Bring the memory back from the trash, or make a superseded memory active again."
                     }
                 },
                 "required": ["id"]
@@ -183,11 +220,16 @@ pub fn call(
                     kind,
                     metadata: args.metadata,
                     force: args.force.unwrap_or(false),
+                    supersedes: args.supersedes.as_deref(),
+                    rejected: args.rejected.unwrap_or(false),
                 })?;
                 match outcome {
                     StoreOutcome::Stored(memory) => {
                         let mut body = to_json(&memory)?;
                         body["stored"] = json!(true);
+                        if let Some(old) = args.supersedes.as_deref() {
+                            body["supersedes"] = json!(service.get(old)?.id);
+                        }
                         Ok(body)
                     }
                     StoreOutcome::Duplicate(duplicate) => Ok(json!({
@@ -219,6 +261,7 @@ pub fn call(
                 let filter = SearchFilter {
                     metadata: args.metadata,
                     kind: parse_kind(args.kind.as_deref())?,
+                    include_superseded: args.include_superseded.unwrap_or(false),
                 };
                 let hits = service.search(&project, &args.query, limit, &filter)?;
                 Ok(json!({ "project_id": project, "results": to_json(&hits)? }))
@@ -227,7 +270,12 @@ pub fn call(
         "memory_delete" => {
             let args: DeleteArguments = parse_arguments(name, arguments)?;
             run(service, |service| {
-                Ok(json!({ "deleted": service.delete(&args.id)? }))
+                let deleted = if args.permanent.unwrap_or(false) {
+                    service.purge(&args.id)?
+                } else {
+                    service.delete(&args.id)?
+                };
+                Ok(json!({ "deleted": deleted }))
             })
         }
         "memory_update" => {
@@ -240,6 +288,8 @@ pub fn call(
                         content: args.content,
                         kind,
                         metadata: args.metadata,
+                        rejected: args.rejected,
+                        restore: args.restore.unwrap_or(false),
                     },
                 )?;
                 to_json(&memory)

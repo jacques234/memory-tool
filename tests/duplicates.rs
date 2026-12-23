@@ -78,6 +78,8 @@ fn second_similarity(first: &str, second: &str) -> Result<Option<f32>, TestError
         kind: Kind::Project,
         metadata: None,
         force: true,
+        supersedes: None,
+        rejected: false,
     })?;
     // Measure the real similarity: force the second one too only when it was
     // not flagged, so the value is printed either way via the outcome.
@@ -87,6 +89,8 @@ fn second_similarity(first: &str, second: &str) -> Result<Option<f32>, TestError
         kind: Kind::Project,
         metadata: None,
         force: false,
+        supersedes: None,
+        rejected: false,
     })?;
     Ok(match outcome {
         StoreOutcome::Duplicate(d) => {

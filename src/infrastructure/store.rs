@@ -7,9 +7,12 @@ use rusqlite::{
 use serde_json::Value;
 
 use crate::domain::error::MemoryError;
-use crate::domain::models::{Kind, Memory};
+use crate::domain::models::{Kind, Memory, Status};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
+
+/// Days a memory stays in the trash before `Store::open` purges it.
+pub const TRASH_RETENTION_DAYS: i64 = 30;
 
 const MIGRATION_1: &str = "
 CREATE TABLE memories (
@@ -51,6 +54,59 @@ UPDATE memories SET kind = json_extract(metadata, '$.type')
 CREATE INDEX memories_project_kind_idx ON memories(project_id, kind, updated_at);
 ";
 
+const MIGRATION_3: &str = "
+ALTER TABLE memories ADD COLUMN status TEXT NOT NULL DEFAULT 'active'
+  CHECK (status IN ('active','superseded','deleted'));
+ALTER TABLE memories ADD COLUMN superseded_by TEXT;
+ALTER TABLE memories ADD COLUMN rejected INTEGER NOT NULL DEFAULT 0 CHECK (rejected IN (0,1));
+ALTER TABLE memories ADD COLUMN deleted_at TEXT;
+";
+
+/// Phrases that, up to schema v2, made search hide a chunk as a discarded
+/// decision. Migration 3 turns them into the `rejected` flag once; from then
+/// on the flag is set by whoever stores the memory, in any language.
+const LEGACY_REJECTION_MARKERS: &[&str] = &[
+    "descartamos",
+    "descartado",
+    "descartada",
+    "se descartó",
+    "rechazamos",
+    "se rechazó",
+    "no usaremos",
+    "no se usará",
+    "no se usarán",
+];
+
+/// Marks as rejected the memories that search used to hide entirely: those
+/// whose every chunk carries a legacy marker.
+fn mark_legacy_rejections(tx: &Transaction<'_>) -> Result<(), MemoryError> {
+    let mut all_marked: std::collections::BTreeMap<String, bool> =
+        std::collections::BTreeMap::new();
+    {
+        let mut stmt = tx
+            .prepare("SELECT memory_id, text FROM chunks")
+            .map_err(db)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(db)?;
+        for row in rows {
+            let (memory_id, text) = row.map_err(db)?;
+            let lower = text.to_lowercase();
+            let marked = LEGACY_REJECTION_MARKERS.iter().any(|m| lower.contains(m));
+            let entry = all_marked.entry(memory_id).or_insert(true);
+            *entry = *entry && marked;
+        }
+    }
+    for (memory_id, _) in all_marked.iter().filter(|(_, marked)| **marked) {
+        tx.execute(
+            "UPDATE memories SET rejected = 1 WHERE id = ?1",
+            params![memory_id],
+        )
+        .map_err(db)?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChunkRow {
     pub chunk_id: i64,
@@ -61,6 +117,7 @@ pub struct ChunkRow {
     pub kind: Kind,
     pub created_at: String,
     pub updated_at: String,
+    pub rejected: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -68,6 +125,8 @@ pub struct ListFilter {
     pub project_id: Option<String>,
     pub kind: Option<Kind>,
     pub limit: Option<usize>,
+    /// Statuses to list; empty means only active memories.
+    pub statuses: Vec<Status>,
 }
 
 pub struct Store {
@@ -93,8 +152,18 @@ fn parse_json(s: &str) -> Value {
 }
 
 const CHUNK_SELECT: &str =
-    "SELECT c.id, c.memory_id, c.text, c.embedding, m.metadata, m.created_at, m.kind, COALESCE(m.updated_at, m.created_at) \
+    "SELECT c.id, c.memory_id, c.text, c.embedding, m.metadata, m.created_at, m.kind, COALESCE(m.updated_at, m.created_at), m.rejected \
      FROM chunks c JOIN memories m ON m.id = c.memory_id";
+
+/// SQL condition on `memories m` for what search may see: active memories,
+/// plus superseded ones when the history is asked for. Never the trash.
+fn visible(with_history: bool) -> &'static str {
+    if with_history {
+        "m.status IN ('active','superseded')"
+    } else {
+        "m.status = 'active'"
+    }
+}
 
 fn kind_col(r: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Kind> {
     let s: String = r.get(idx)?;
@@ -103,8 +172,16 @@ fn kind_col(r: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Kind> {
     })
 }
 
+fn status_col(r: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Status> {
+    let s: String = r.get(idx)?;
+    Status::parse(&s).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
 const MEMORY_SELECT: &str =
-    "SELECT id, project_id, kind, content, metadata, created_at, COALESCE(updated_at, created_at) FROM memories";
+    "SELECT id, project_id, kind, content, metadata, created_at, COALESCE(updated_at, created_at), \
+     status, superseded_by, rejected, deleted_at FROM memories";
 
 fn memory_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
     let meta: String = r.get(4)?;
@@ -116,6 +193,10 @@ fn memory_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Memory> {
         metadata: parse_json(&meta),
         created_at: r.get(5)?,
         updated_at: r.get(6)?,
+        status: status_col(r, 7)?,
+        superseded_by: r.get(8)?,
+        rejected: r.get(9)?,
+        deleted_at: r.get(10)?,
     })
 }
 
@@ -131,6 +212,7 @@ fn chunk_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChunkRow> {
         created_at: r.get(5)?,
         kind: kind_col(r, 6)?,
         updated_at: r.get(7)?,
+        rejected: r.get(8)?,
     })
 }
 
@@ -221,7 +303,7 @@ fn backup_before_migration(
     result.map_err(fail)
 }
 
-/// Applies pending migrations (v0 -> 1 -> 2) inside the caller's IMMEDIATE
+/// Applies pending migrations (v0 -> 1 -> 2 -> 3) inside the caller's IMMEDIATE
 /// transaction. A database that already has data is copied first; one written
 /// by a newer memory-tool is refused, because this binary would misread it.
 fn migrate(tx: &Transaction<'_>, path: &Path, busy_timeout: Duration) -> Result<(), MemoryError> {
@@ -242,11 +324,70 @@ fn migrate(tx: &Transaction<'_>, path: &Path, busy_timeout: Duration) -> Result<
     if version < 2 {
         tx.execute_batch(MIGRATION_2).map_err(db)?;
     }
+    if version < 3 {
+        tx.execute_batch(MIGRATION_3).map_err(db)?;
+        mark_legacy_rejections(tx)?;
+    }
     if version < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(db)?;
     }
     Ok(())
+}
+
+/// Shortest id prefix `Store::resolve_id` accepts; the ids shown to agents
+/// and in `list` are 8 characters long.
+const MIN_ID_PREFIX: usize = 8;
+
+fn insert_chunks(
+    tx: &Transaction<'_>,
+    memory: &Memory,
+    chunks: &[(String, Vec<f32>)],
+) -> Result<(), MemoryError> {
+    let mut stmt = tx
+        .prepare(
+            "INSERT INTO chunks(memory_id, project_id, ord, text, embedding) VALUES (?1,?2,?3,?4,?5)",
+        )
+        .map_err(db)?;
+    for (ord, (text, emb)) in chunks.iter().enumerate() {
+        stmt.execute(params![
+            memory.id,
+            memory.project_id,
+            ord as i64,
+            text,
+            encode(emb)
+        ])
+        .map_err(db)?;
+    }
+    Ok(())
+}
+
+fn insert_rows(
+    tx: &Transaction<'_>,
+    memory: &Memory,
+    chunks: &[(String, Vec<f32>)],
+) -> Result<(), MemoryError> {
+    let metadata =
+        serde_json::to_string(&memory.metadata).map_err(|e| MemoryError::Storage(e.to_string()))?;
+    tx.execute(
+        "INSERT INTO memories(id, project_id, kind, content, metadata, created_at, updated_at, \
+         status, superseded_by, rejected, deleted_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![
+            memory.id,
+            memory.project_id,
+            memory.kind.as_str(),
+            memory.content,
+            metadata,
+            memory.created_at,
+            memory.updated_at,
+            memory.status.as_str(),
+            memory.superseded_by,
+            memory.rejected,
+            memory.deleted_at
+        ],
+    )
+    .map_err(db)?;
+    insert_chunks(tx, memory, chunks)
 }
 
 impl Store {
@@ -301,7 +442,12 @@ impl Store {
             }
         };
         tx.commit().map_err(db)?;
-        Ok(Store { conn, dimension })
+        let mut store = Store { conn, dimension };
+        let cutoff = chrono::Utc::now() - chrono::Duration::days(TRASH_RETENTION_DAYS);
+        if let Err(e) = store.purge_deleted(&cutoff.to_rfc3339()) {
+            eprintln!("no se pudo vaciar la papelera antigua: {e}");
+        }
+        Ok(store)
     }
 
     /// Opens an existing database without creating it and without checking the
@@ -351,57 +497,62 @@ impl Store {
             .map_err(db)
     }
 
+    fn check_dimension(&self, chunks: &[(String, Vec<f32>)]) -> Result<(), MemoryError> {
+        match chunks.iter().find(|(_, e)| e.len() != self.dimension) {
+            Some((_, e)) => Err(MemoryError::InvalidInput(format!(
+                "dimensión de embedding {} distinta de la registrada {}",
+                e.len(),
+                self.dimension
+            ))),
+            None => Ok(()),
+        }
+    }
+
     pub fn insert_memory(
         &mut self,
         memory: &Memory,
         chunks: &[(String, Vec<f32>)],
     ) -> Result<(), MemoryError> {
-        if let Some((_, e)) = chunks.iter().find(|(_, e)| e.len() != self.dimension) {
-            return Err(MemoryError::InvalidInput(format!(
-                "dimensión de embedding {} distinta de la registrada {}",
-                e.len(),
-                self.dimension
-            )));
-        }
-        let metadata = serde_json::to_string(&memory.metadata)
-            .map_err(|e| MemoryError::Storage(e.to_string()))?;
+        self.check_dimension(chunks)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db)?;
-        tx.execute(
-            "INSERT INTO memories(id, project_id, kind, content, metadata, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![
-                memory.id,
-                memory.project_id,
-                memory.kind.as_str(),
-                memory.content,
-                metadata,
-                memory.created_at,
-                memory.updated_at
-            ],
-        )
-        .map_err(db)?;
-        {
-            let mut stmt = tx
-                .prepare(
-                    "INSERT INTO chunks(memory_id, project_id, ord, text, embedding) VALUES (?1,?2,?3,?4,?5)",
-                )
-                .map_err(db)?;
-            for (ord, (text, emb)) in chunks.iter().enumerate() {
-                stmt.execute(params![
-                    memory.id,
-                    memory.project_id,
-                    ord as i64,
-                    text,
-                    encode(emb)
-                ])
-                .map_err(db)?;
-            }
+        insert_rows(&tx, memory, chunks)?;
+        tx.commit().map_err(db)
+    }
+
+    /// Inserts `memory` and, in the same transaction, marks the active memory
+    /// `old_id` as superseded by it. Nothing is written if `old_id` is not an
+    /// active memory.
+    pub fn insert_superseding(
+        &mut self,
+        memory: &Memory,
+        chunks: &[(String, Vec<f32>)],
+        old_id: &str,
+    ) -> Result<(), MemoryError> {
+        self.check_dimension(chunks)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+        insert_rows(&tx, memory, chunks)?;
+        let n = tx
+            .execute(
+                "UPDATE memories SET status = 'superseded', superseded_by = ?2 \
+                 WHERE id = ?1 AND status = 'active'",
+                params![old_id, memory.id],
+            )
+            .map_err(db)?;
+        if n == 0 {
+            return Err(MemoryError::InvalidInput(format!(
+                "no hay una memoria vigente con id {old_id}"
+            )));
         }
         tx.commit().map_err(db)
     }
 
+    /// Erases a memory for good, whatever its status.
     pub fn delete_memory(&mut self, id: &str) -> Result<bool, MemoryError> {
         let tx = self
             .conn
@@ -416,31 +567,128 @@ impl Store {
         Ok(n > 0)
     }
 
+    /// Chunks of the project's active memories.
     pub fn project_chunks(&self, project_id: &str) -> Result<Vec<ChunkRow>, MemoryError> {
-        let sql = format!("{CHUNK_SELECT} WHERE c.project_id = ?1 ORDER BY c.id");
+        self.chunks_of(project_id, false)
+    }
+
+    /// Chunks of the project's active and superseded memories.
+    pub fn project_chunks_with_history(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<ChunkRow>, MemoryError> {
+        self.chunks_of(project_id, true)
+    }
+
+    fn chunks_of(
+        &self,
+        project_id: &str,
+        with_history: bool,
+    ) -> Result<Vec<ChunkRow>, MemoryError> {
+        let sql = format!(
+            "{CHUNK_SELECT} WHERE c.project_id = ?1 AND {} ORDER BY c.id",
+            visible(with_history)
+        );
         let mut stmt = self.conn.prepare(&sql).map_err(db)?;
         let rows = stmt.query_map(params![project_id], chunk_row).map_err(db)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(db)
     }
 
+    /// Full-text matches among the project's active memories, best first.
     pub fn lexical_search(
         &self,
         project_id: &str,
         match_expr: &str,
         limit: usize,
     ) -> Result<Vec<i64>, MemoryError> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT c.id FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid \
-                 WHERE chunks_fts MATCH ?1 AND c.project_id = ?2 \
-                 ORDER BY bm25(chunks_fts) ASC LIMIT ?3",
-            )
-            .map_err(db)?;
+        self.lexical(project_id, match_expr, limit, false)
+    }
+
+    /// Like `lexical_search`, also over superseded memories.
+    pub fn lexical_search_with_history(
+        &self,
+        project_id: &str,
+        match_expr: &str,
+        limit: usize,
+    ) -> Result<Vec<i64>, MemoryError> {
+        self.lexical(project_id, match_expr, limit, true)
+    }
+
+    fn lexical(
+        &self,
+        project_id: &str,
+        match_expr: &str,
+        limit: usize,
+        with_history: bool,
+    ) -> Result<Vec<i64>, MemoryError> {
+        let sql = format!(
+            "SELECT c.id FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid \
+             JOIN memories m ON m.id = c.memory_id \
+             WHERE chunks_fts MATCH ?1 AND c.project_id = ?2 AND {} \
+             ORDER BY bm25(chunks_fts) ASC LIMIT ?3",
+            visible(with_history)
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(db)?;
         let rows = stmt
             .query_map(params![match_expr, project_id, limit as i64], |r| r.get(0))
             .map_err(db)?;
         rows.collect::<Result<Vec<i64>, _>>().map_err(db)
+    }
+
+    /// Erases the trashed memories whose `deleted_at` is before `before`
+    /// (RFC 3339, UTC) and returns how many there were.
+    pub fn purge_deleted(&mut self, before: &str) -> Result<usize, MemoryError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+        tx.execute(
+            "DELETE FROM chunks WHERE memory_id IN \
+             (SELECT id FROM memories WHERE status = 'deleted' AND deleted_at < ?1)",
+            params![before],
+        )
+        .map_err(db)?;
+        let n = tx
+            .execute(
+                "DELETE FROM memories WHERE status = 'deleted' AND deleted_at < ?1",
+                params![before],
+            )
+            .map_err(db)?;
+        tx.commit().map_err(db)?;
+        Ok(n)
+    }
+
+    /// The full id for `text`: itself when a memory has that id, otherwise the
+    /// only memory whose id starts with it (8 characters or more). `None`
+    /// when nothing matches; an error when several do.
+    pub fn resolve_id(&self, text: &str) -> Result<Option<String>, MemoryError> {
+        let exact: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM memories WHERE id = ?1",
+                params![text],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db)?;
+        if exact.is_some() || text.chars().count() < MIN_ID_PREFIX {
+            return Ok(exact);
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM memories WHERE substr(id, 1, length(?1)) = ?1 LIMIT 2")
+            .map_err(db)?;
+        let mut ids = stmt
+            .query_map(params![text], |r| r.get::<_, String>(0))
+            .map_err(db)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db)?;
+        if ids.len() > 1 {
+            return Err(MemoryError::InvalidInput(format!(
+                "el id {text} coincide con varias memorias: usa el id completo"
+            )));
+        }
+        Ok(ids.pop())
     }
 
     pub fn chunks_by_ids(&self, ids: &[i64]) -> Result<Vec<ChunkRow>, MemoryError> {
@@ -475,24 +723,14 @@ impl Store {
             .map_err(db)
     }
 
-    /// Rewrites kind, content, metadata and updated_at. When `chunks` is `Some`
+    /// Rewrites every field but the id, the project and created_at. When `chunks` is `Some`
     /// the memory's chunks are replaced (FTS follows through the triggers).
     pub fn update_memory(
         &mut self,
         memory: &Memory,
         chunks: Option<&[(String, Vec<f32>)]>,
     ) -> Result<(), MemoryError> {
-        if let Some((_, e)) = chunks
-            .into_iter()
-            .flatten()
-            .find(|(_, e)| e.len() != self.dimension)
-        {
-            return Err(MemoryError::InvalidInput(format!(
-                "dimensión de embedding {} distinta de la registrada {}",
-                e.len(),
-                self.dimension
-            )));
-        }
+        self.check_dimension(chunks.unwrap_or_default())?;
         let metadata = serde_json::to_string(&memory.metadata)
             .map_err(|e| MemoryError::Storage(e.to_string()))?;
         let tx = self
@@ -501,13 +739,18 @@ impl Store {
             .map_err(db)?;
         let n = tx
             .execute(
-                "UPDATE memories SET kind = ?2, content = ?3, metadata = ?4, updated_at = ?5 WHERE id = ?1",
+                "UPDATE memories SET kind = ?2, content = ?3, metadata = ?4, updated_at = ?5, \
+                 status = ?6, superseded_by = ?7, rejected = ?8, deleted_at = ?9 WHERE id = ?1",
                 params![
                     memory.id,
                     memory.kind.as_str(),
                     memory.content,
                     metadata,
-                    memory.updated_at
+                    memory.updated_at,
+                    memory.status.as_str(),
+                    memory.superseded_by,
+                    memory.rejected,
+                    memory.deleted_at
                 ],
             )
             .map_err(db)?;
@@ -523,21 +766,7 @@ impl Store {
                 params![memory.id],
             )
             .map_err(db)?;
-            let mut stmt = tx
-                .prepare(
-                    "INSERT INTO chunks(memory_id, project_id, ord, text, embedding) VALUES (?1,?2,?3,?4,?5)",
-                )
-                .map_err(db)?;
-            for (ord, (text, emb)) in chunks.iter().enumerate() {
-                stmt.execute(params![
-                    memory.id,
-                    memory.project_id,
-                    ord as i64,
-                    text,
-                    encode(emb)
-                ])
-                .map_err(db)?;
-            }
+            insert_chunks(&tx, memory, chunks)?;
         }
         tx.commit().map_err(db)
     }
@@ -553,6 +782,16 @@ impl Store {
             sql.push_str(" AND kind = ?");
             args.push(k.as_str().to_string().into());
         }
+        let statuses: &[Status] = if filter.statuses.is_empty() {
+            &[Status::Active]
+        } else {
+            &filter.statuses
+        };
+        sql.push_str(&format!(
+            " AND status IN ({})",
+            placeholders(statuses.len())
+        ));
+        args.extend(statuses.iter().map(|s| s.as_str().to_string().into()));
         sql.push_str(" ORDER BY COALESCE(updated_at, created_at) DESC, id");
         if let Some(limit) = filter.limit {
             sql.push_str(" LIMIT ?");

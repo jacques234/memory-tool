@@ -29,11 +29,13 @@ fn memory_line(m: &Memory) -> String {
     let id: String = m.id.chars().take(8).collect();
     let date: String = m.updated_at.chars().take(10).collect();
     let content = m.content.split_whitespace().collect::<Vec<_>>().join(" ");
-    format!("- [{id}] {content} ({date})\n")
+    let label = if m.rejected { "(rechazada) " } else { "" };
+    format!("- [{id}] {label}{content} ({date})\n")
 }
 
 /// Renders the memories as a compact text of at most `budget` characters.
-/// Whole memories are added in priority order; the rest are only counted.
+/// Whole memories are added in priority order (within a kind, accepted
+/// memories before rejected alternatives); the rest are only counted.
 pub fn render_context(project_id: &str, memories: &[Memory], budget: usize) -> String {
     if memories.is_empty() {
         return String::new();
@@ -50,6 +52,7 @@ pub fn render_context(project_id: &str, memories: &[Memory], budget: usize) -> S
     sorted.sort_by(|a, b| {
         priority(a.kind)
             .cmp(&priority(b.kind))
+            .then_with(|| a.rejected.cmp(&b.rejected))
             .then_with(|| b.updated_at.cmp(&a.updated_at))
     });
 

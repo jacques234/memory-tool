@@ -4,12 +4,13 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::error::MemoryError;
-use crate::domain::models::Memory;
+use crate::domain::models::{Memory, Status};
 use crate::infrastructure::store::{ListFilter, Store};
 use crate::services::memory_service::MemoryService;
 
 pub const EXPORT_FORMAT: &str = "memory-tool-export";
-pub const EXPORT_VERSION: u32 = 1;
+/// Version 2 added status, superseded_by, rejected and deleted_at.
+pub const EXPORT_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportFile {
@@ -25,11 +26,13 @@ pub struct ImportReport {
     pub skipped: usize,
 }
 
+/// Active memories and the ones they replaced; the trash is left out.
 pub fn export(store: &Store, project_id: Option<&str>) -> Result<ExportFile, MemoryError> {
     let memories = store.list_memories(&ListFilter {
         project_id: project_id.map(str::to_string),
         kind: None,
         limit: None,
+        statuses: vec![Status::Active, Status::Superseded],
     })?;
     Ok(ExportFile {
         format: EXPORT_FORMAT.to_string(),

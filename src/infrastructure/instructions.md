@@ -12,4 +12,7 @@ Usa el servidor MCP `memory-tool` como memoria a largo plazo de cada proyecto.
   - `project`: hechos generales y estado de una entrega.
 - No guardes secretos, tokens, contraseñas, cadenas de conexión ni datos de producción, ni lo que ya se lee fácil en el código o en git.
 - Una idea por memoria, corta y concreta, con nombres reales de archivos, comandos o commits. Termina con `**Why:**` (el motivo) y `**How to apply:**` (cuándo usarla).
-- Si `memory_store` responde `stored: false` porque ya existe una memoria parecida y el hecho cambió, actualízala con `memory_update` y su `id`; no borres y vuelvas a guardar. Si es otra cosa, guarda con `force: true`.
+- Si un hecho cambió, guarda el nuevo con `memory_store` y `supersedes` con el `id` del anterior: el anterior queda como historial y deja de aparecer. Usa `memory_update` solo para corregir una memoria sin que cambie el hecho.
+- Si `memory_store` responde `stored: false` porque ya existe una memoria parecida y el hecho cambió, vuelve a guardar con `supersedes` y ese `id`. Si es otra cosa, guarda con `force: true`.
+- Guarda con `rejected: true` una alternativa que se evaluó y se descartó (qué no hacer y por qué).
+- `memory_delete` manda la memoria a la papelera y `memory_update` con `restore: true` la recupera. Usa `permanent: true` solo para algo que nunca debió guardarse, como un secreto.

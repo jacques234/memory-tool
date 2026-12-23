@@ -4,14 +4,14 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
 use crate::domain::error::MemoryError;
-use crate::domain::models::{Kind, Memory, SearchHit};
+use crate::domain::models::{Kind, Memory, SearchHit, Status};
 use crate::domain::ports::{Embedder, Reranker};
 use crate::infrastructure::store::{ChunkRow, Store};
 use crate::services::chunking::split_into_chunks;
 use crate::services::lexical::{clean_lexical_query, fts_match_expression};
 use crate::services::metadata::json_contains;
 pub use crate::services::ranking::SearchConfig;
-use crate::services::ranking::{is_discarded_decision, recency_decay, rrf_fuse};
+use crate::services::ranking::{recency_decay, rrf_fuse};
 
 pub const MAX_LIMIT: usize = 50;
 const CANDIDATES_PER_LIST: usize = 50;
@@ -22,6 +22,10 @@ pub struct NewMemory<'a> {
     pub kind: Kind,
     pub metadata: Option<Value>,
     pub force: bool,
+    /// Id (or its first 8 characters) of the active memory this one replaces.
+    pub supersedes: Option<&'a str>,
+    /// The memory records an alternative that was turned down.
+    pub rejected: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -41,12 +45,17 @@ pub struct MemoryChanges {
     pub content: Option<String>,
     pub kind: Option<Kind>,
     pub metadata: Option<Value>,
+    pub rejected: Option<bool>,
+    /// Bring the memory back from the trash, or make a superseded one active.
+    pub restore: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct SearchFilter {
     pub metadata: Option<Value>,
     pub kind: Option<Kind>,
+    /// Also search the memories that were replaced by a newer one.
+    pub include_superseded: bool,
 }
 
 pub struct MemoryService {
@@ -106,9 +115,14 @@ impl MemoryService {
                 "metadata debe ser un objeto JSON".into(),
             ));
         }
+        let replaced = match new.supersedes {
+            Some(old) => Some(self.replaceable(old, new.project_id)?),
+            None => None,
+        };
         let chunks = self.embed_chunks(new.content)?;
         if !new.force {
-            if let Some(duplicate) = self.find_duplicate(new.project_id, &chunks)? {
+            let duplicate = self.find_duplicate(new.project_id, &chunks, replaced.as_deref())?;
+            if let Some(duplicate) = duplicate {
                 return Ok(StoreOutcome::Duplicate(duplicate));
             }
         }
@@ -120,15 +134,50 @@ impl MemoryService {
             metadata,
             created_at: at.to_rfc3339(),
             updated_at: at.to_rfc3339(),
+            rejected: new.rejected,
+            ..Default::default()
         };
-        self.store.insert_memory(&memory, &chunks)?;
+        match replaced {
+            Some(old) => self.store.insert_superseding(&memory, &chunks, &old)?,
+            None => self.store.insert_memory(&memory, &chunks)?,
+        }
         Ok(StoreOutcome::Stored(memory))
     }
 
+    /// The memory `id` names: by its full id or by its first 8 characters.
+    pub fn get(&self, id: &str) -> Result<Memory, MemoryError> {
+        let missing = || MemoryError::InvalidInput(format!("no existe la memoria {id}"));
+        let full = self.store.resolve_id(id)?.ok_or_else(missing)?;
+        self.store.get_memory(&full)?.ok_or_else(missing)
+    }
+
+    /// Full id of the memory a new one may replace: active and in `project_id`.
+    fn replaceable(&self, id: &str, project_id: &str) -> Result<String, MemoryError> {
+        let old = self.get(id)?;
+        if old.project_id != project_id {
+            return Err(MemoryError::InvalidInput(format!(
+                "la memoria {} es del proyecto \"{}\", no de \"{project_id}\"",
+                old.id, old.project_id
+            )));
+        }
+        if old.status != Status::Active {
+            return Err(MemoryError::InvalidInput(format!(
+                "la memoria {} no está vigente ({}): solo se reemplaza una memoria vigente",
+                old.id,
+                old.status.as_str()
+            )));
+        }
+        Ok(old.id)
+    }
+
     pub fn update(&mut self, id: &str, changes: MemoryChanges) -> Result<Memory, MemoryError> {
-        if changes.content.is_none() && changes.kind.is_none() && changes.metadata.is_none() {
+        let edits = changes.content.is_some()
+            || changes.kind.is_some()
+            || changes.metadata.is_some()
+            || changes.rejected.is_some();
+        if !edits && !changes.restore {
             return Err(MemoryError::InvalidInput(
-                "indica al menos un cambio: content, kind o metadata".into(),
+                "indica al menos un cambio: content, kind, metadata, rejected o restore".into(),
             ));
         }
         if changes
@@ -145,10 +194,17 @@ impl MemoryService {
                 "metadata debe ser un objeto JSON".into(),
             ));
         }
-        let mut memory = self
-            .store
-            .get_memory(id)?
-            .ok_or_else(|| MemoryError::InvalidInput(format!("no existe la memoria {id}")))?;
+        let mut memory = self.get(id)?;
+        if changes.restore {
+            memory.status = Status::Active;
+            memory.superseded_by = None;
+            memory.deleted_at = None;
+        } else if memory.status == Status::Deleted {
+            return Err(MemoryError::InvalidInput(format!(
+                "la memoria {} está en la papelera: restáurala con restore: true",
+                memory.id
+            )));
+        }
         let mut chunks = None;
         if let Some(content) = changes.content {
             chunks = Some(self.embed_chunks(&content)?);
@@ -160,7 +216,12 @@ impl MemoryService {
         if let Some(metadata) = changes.metadata {
             memory.metadata = metadata;
         }
-        memory.updated_at = Utc::now().to_rfc3339();
+        if let Some(rejected) = changes.rejected {
+            memory.rejected = rejected;
+        }
+        if edits {
+            memory.updated_at = Utc::now().to_rfc3339();
+        }
         self.store.update_memory(&memory, chunks.as_deref())?;
         Ok(memory)
     }
@@ -191,15 +252,20 @@ impl MemoryService {
         Ok(texts.into_iter().zip(embeddings).collect())
     }
 
-    /// The most similar memory of the project, if it reaches the threshold.
+    /// The most similar active memory of the project, if it reaches the
+    /// threshold; `except` (the memory being replaced) is not considered.
     /// Similarity of a memory is the best dot product over (new chunk, chunk) pairs.
     fn find_duplicate(
         &self,
         project_id: &str,
         chunks: &[(String, Vec<f32>)],
+        except: Option<&str>,
     ) -> Result<Option<DuplicateOf>, MemoryError> {
         let mut best: Option<(String, f32)> = None;
         for row in self.store.project_chunks(project_id)? {
+            if except == Some(row.memory_id.as_str()) {
+                continue;
+            }
             let similarity = chunks
                 .iter()
                 .map(|(_, e)| dot(e, &row.embedding))
@@ -246,9 +312,13 @@ impl MemoryService {
         let limit = limit.min(MAX_LIMIT);
         let query_vec = self.embedder.embed_query(query)?;
 
-        let chunks: HashMap<i64, ChunkRow> = self
-            .store
-            .project_chunks(project_id)?
+        let with_history = filter.include_superseded;
+        let rows = if with_history {
+            self.store.project_chunks_with_history(project_id)?
+        } else {
+            self.store.project_chunks(project_id)?
+        };
+        let chunks: HashMap<i64, ChunkRow> = rows
             .into_iter()
             .filter(|c| {
                 filter
@@ -275,18 +345,25 @@ impl MemoryService {
 
         // Lexical ranking.
         let lexical_ids: Vec<i64> = match fts_match_expression(&clean_lexical_query(query)) {
-            Some(expr) => self
-                .store
-                .lexical_search(project_id, &expr, CANDIDATES_PER_LIST)?
-                .into_iter()
-                .filter(|id| chunks.contains_key(id))
-                .collect(),
+            Some(expr) => {
+                let ids = if with_history {
+                    self.store.lexical_search_with_history(
+                        project_id,
+                        &expr,
+                        CANDIDATES_PER_LIST,
+                    )?
+                } else {
+                    self.store
+                        .lexical_search(project_id, &expr, CANDIDATES_PER_LIST)?
+                };
+                ids.into_iter()
+                    .filter(|id| chunks.contains_key(id))
+                    .collect()
+            }
             None => Vec::new(),
         };
 
-        // Fuse, then keep the best chunk of each memory. Chunks that state a
-        // discarded decision are skipped, so their memory can still be
-        // represented by its next-best chunk.
+        // Fuse, then keep the best chunk of each memory.
         let fused = rrf_fuse(&[&vector_ids, &lexical_ids]);
         let mut seen: Vec<&str> = Vec::new();
         let mut best: Vec<(&ChunkRow, f64)> = Vec::new();
@@ -294,8 +371,7 @@ impl MemoryService {
             let Some(chunk) = chunks.get(&id) else {
                 continue;
             };
-            if seen.contains(&chunk.memory_id.as_str()) || is_discarded_decision(query, &chunk.text)
-            {
+            if seen.contains(&chunk.memory_id.as_str()) {
                 continue;
             }
             seen.push(chunk.memory_id.as_str());
@@ -340,7 +416,10 @@ impl MemoryService {
                 })
                 .collect(),
         };
-        finals.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // A rejected alternative never comes before an accepted memory: both
+        // models score "we turned X down for the payments queue" as a strong
+        // answer to "what do we use for the payments queue?".
+        finals.sort_by(|a, b| a.0.rejected.cmp(&b.0.rejected).then(b.1.total_cmp(&a.1)));
         finals.truncate(limit);
 
         let ids: Vec<String> = finals.iter().map(|(c, _)| c.memory_id.clone()).collect();
@@ -360,7 +439,29 @@ impl MemoryService {
             .collect())
     }
 
+    /// Sends a memory to the trash. `false` when it does not exist or is
+    /// already there.
     pub fn delete(&mut self, id: &str) -> Result<bool, MemoryError> {
-        self.store.delete_memory(id)
+        let Some(full) = self.store.resolve_id(id)? else {
+            return Ok(false);
+        };
+        let Some(mut memory) = self.store.get_memory(&full)? else {
+            return Ok(false);
+        };
+        if memory.status == Status::Deleted {
+            return Ok(false);
+        }
+        memory.status = Status::Deleted;
+        memory.deleted_at = Some(Utc::now().to_rfc3339());
+        self.store.update_memory(&memory, None)?;
+        Ok(true)
+    }
+
+    /// Erases a memory for good, whatever its status. `false` when it does not exist.
+    pub fn purge(&mut self, id: &str) -> Result<bool, MemoryError> {
+        match self.store.resolve_id(id)? {
+            Some(full) => self.store.delete_memory(&full),
+            None => Ok(false),
+        }
     }
 }

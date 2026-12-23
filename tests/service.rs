@@ -3,7 +3,7 @@ mod common;
 use chrono::{Duration, Utc};
 use common::{service, service_with, FailingReranker, ScriptedReranker, TestError};
 use memory_tool::domain::error::MemoryError;
-use memory_tool::domain::models::{Kind, Memory, SearchHit};
+use memory_tool::domain::models::{Kind, Memory, SearchHit, Status};
 use memory_tool::services::memory_service::{
     MemoryChanges, MemoryService, NewMemory, SearchFilter, StoreOutcome,
 };
@@ -23,6 +23,8 @@ fn new_memory<'a>(project: &'a str, content: &'a str, metadata: Option<Value>) -
         kind: Kind::Project,
         metadata,
         force: true,
+        supersedes: None,
+        rejected: false,
     }
 }
 
@@ -67,6 +69,7 @@ fn find(
         &SearchFilter {
             metadata,
             kind: None,
+            ..Default::default()
         },
     )
 }
@@ -277,77 +280,327 @@ fn recency_does_not_beat_relevance() -> Result<(), TestError> {
     Ok(())
 }
 
-fn discarded_case(with_reranker: bool) -> Result<(), TestError> {
-    // The re-ranker prefers the discarded proposal, as the real one does.
-    let reranker: Option<Box<dyn memory_tool::domain::ports::Reranker>> = if with_reranker {
+fn kafka_first_reranker(
+    with_reranker: bool,
+) -> Option<Box<dyn memory_tool::domain::ports::Reranker>> {
+    // The re-ranker prefers the rejected proposal, as the real one does.
+    if with_reranker {
         let (r, _) = ScriptedReranker::new(&[("Kafka", 0.9), ("SQS", 0.6)]);
         Some(Box::new(r))
     } else {
         None
-    };
-    let (_d, mut svc) = service(reranker)?;
+    }
+}
+
+fn put_rejected(
+    svc: &mut MemoryService,
+    project: &str,
+    content: &str,
+) -> Result<Memory, MemoryError> {
+    stored(svc.store(NewMemory {
+        rejected: true,
+        ..new_memory(project, content, None)
+    })?)
+}
+
+fn rejected_case(with_reranker: bool) -> Result<(), TestError> {
+    let (_d, mut svc) = service(kafka_first_reranker(with_reranker))?;
     let accepted = put(&mut svc, "p", "La cola de pagos usa SQS FIFO.", None)?;
-    let discarded = put(
+    let rejected = put_rejected(
+        &mut svc,
+        "p",
+        "Para la cola de pagos evaluamos Kafka y no va.",
+    )?;
+    let hits = find(&svc, "p", "¿Qué usamos para la cola de pagos?", 5, None)?;
+    let ids: Vec<&str> = hits.iter().map(|h| h.memory.id.as_str()).collect();
+    assert_eq!(ids, vec![accepted.id.as_str(), rejected.id.as_str()]);
+    assert!(!hits[0].memory.rejected);
+    assert!(hits[1].memory.rejected);
+    Ok(())
+}
+
+#[test]
+fn rejected_memories_come_after_accepted_ones() -> Result<(), TestError> {
+    rejected_case(true)?;
+    rejected_case(false)
+}
+
+#[test]
+fn wording_alone_does_not_hide_a_memory() -> Result<(), TestError> {
+    let (_d, mut svc) = service(None)?;
+    let m = put(
         &mut svc,
         "p",
         "Para la cola de pagos descartamos usar Kafka por su costo.",
         None,
     )?;
     let hits = find(&svc, "p", "¿Qué usamos para la cola de pagos?", 5, None)?;
-    let ids: Vec<&str> = hits.iter().map(|h| h.memory.id.as_str()).collect();
-    assert_eq!(ids, vec![accepted.id.as_str()]);
-    // Asking about discarded options still finds them.
-    let hits = find(
-        &svc,
-        "p",
-        "¿Qué descartamos para la cola de pagos?",
-        5,
-        None,
-    )?;
-    assert!(hits.iter().any(|h| h.memory.id == discarded.id));
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].memory.id, m.id);
+    assert!(!hits[0].memory.rejected);
     Ok(())
 }
 
 #[test]
-fn discarded_decision_is_filtered() -> Result<(), TestError> {
-    discarded_case(true)?;
-    discarded_case(false)
-}
-
-// Two paragraphs of >= 80 chars: two chunks. The first one matches the query
-// best but mentions something discarded; the second one is the answer.
-const MARKER_PARAGRAPH: &str = "Durante el incidente de la cola de pagos se descartó un problema de DNS en los servidores de la cola de pagos.";
-const ANSWER_PARAGRAPH: &str = "La causa raíz del incidente fue un certificado TLS vencido en el balanceador interno de la plataforma.";
-
-fn discarded_chunk_case(with_reranker: bool) -> Result<(), TestError> {
-    let (reranker, seen) = ScriptedReranker::new(&[("TLS", 0.8)]);
-    let reranker: Option<Box<dyn memory_tool::domain::ports::Reranker>> = if with_reranker {
-        Some(Box::new(reranker))
-    } else {
-        None
-    };
-    let (_d, mut svc) = service(reranker)?;
-    let postmortem = put(
+fn an_accepted_memory_takes_the_only_slot_over_a_rejected_one() -> Result<(), TestError> {
+    // The trap the re-ranker falls into: it scores the rejected proposal higher.
+    let (_d, mut svc) = service(kafka_first_reranker(true))?;
+    let accepted = put(&mut svc, "p", "La cola de pagos usa SQS FIFO.", None)?;
+    put_rejected(
         &mut svc,
         "p",
-        &format!("{MARKER_PARAGRAPH}\n\n{ANSWER_PARAGRAPH}"),
-        None,
+        "Para la cola de pagos evaluamos Kafka y no va.",
     )?;
-    let hits = find(&svc, "p", "incidente cola de pagos", 5, None)?;
-    let ids: Vec<&str> = hits.iter().map(|h| h.memory.id.as_str()).collect();
-    assert_eq!(ids, vec![postmortem.id.as_str()]);
-    if with_reranker {
-        // The memory is represented by its neutral chunk.
-        let seen = seen.borrow();
-        assert_eq!(seen.as_slice(), [ANSWER_PARAGRAPH.to_string()]);
-    }
+    let hits = find(&svc, "p", "¿Qué usamos para la cola de pagos?", 1, None)?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].memory.id, accepted.id);
     Ok(())
 }
 
 #[test]
-fn discarded_chunk_falls_back_to_next_chunk() -> Result<(), TestError> {
-    discarded_chunk_case(true)?;
-    discarded_chunk_case(false)
+fn rejected_memories_are_still_found_when_nothing_accepted_matches() -> Result<(), TestError> {
+    let (_d, mut svc) = service(None)?;
+    let rejected = put_rejected(
+        &mut svc,
+        "p",
+        "Para la cola de pagos evaluamos Kafka y no va.",
+    )?;
+    let hits = find(&svc, "p", "cola de pagos Kafka", 1, None)?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].memory.id, rejected.id);
+    Ok(())
+}
+
+fn superseding<'a>(project: &'a str, content: &'a str, old: &'a str) -> NewMemory<'a> {
+    NewMemory {
+        force: false,
+        supersedes: Some(old),
+        ..new_memory(project, content, None)
+    }
+}
+
+fn find_with_history(
+    svc: &MemoryService,
+    project: &str,
+    query: &str,
+) -> Result<Vec<SearchHit>, MemoryError> {
+    svc.search(
+        project,
+        query,
+        10,
+        &SearchFilter {
+            include_superseded: true,
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn superseding_replaces_the_old_memory_in_search() -> Result<(), TestError> {
+    let (_d, mut svc) = service(None)?;
+    let old = put(&mut svc, "p", "La cola de pagos usa SQS FIFO.", None)?;
+    let new = stored(svc.store(superseding(
+        "p",
+        "La cola de pagos pasa a Kafka por volumen.",
+        &old.id,
+    ))?)?;
+    assert_eq!(new.status, Status::Active);
+
+    let hits = find(&svc, "p", "cola de pagos", 5, None)?;
+    let ids: Vec<&str> = hits.iter().map(|h| h.memory.id.as_str()).collect();
+    assert_eq!(ids, vec![new.id.as_str()]);
+
+    let history = find_with_history(&svc, "p", "cola de pagos")?;
+    let replaced = history
+        .iter()
+        .find(|h| h.memory.id == old.id)
+        .ok_or("la reemplazada debía salir en el historial")?;
+    assert_eq!(replaced.memory.status, Status::Superseded);
+    assert_eq!(
+        replaced.memory.superseded_by.as_deref(),
+        Some(new.id.as_str())
+    );
+    Ok(())
+}
+
+#[test]
+fn superseding_is_not_blocked_as_a_duplicate_of_what_it_replaces() -> Result<(), TestError> {
+    let (_d, mut svc) = service(None)?;
+    let old = put(&mut svc, "p", P1, None)?;
+    let other = put(&mut svc, "p", P2, None)?;
+    // Same text as the memory it replaces: stored.
+    let outcome = svc.store(superseding("p", P1, &old.id))?;
+    assert!(matches!(outcome, StoreOutcome::Stored(_)));
+    // Same text as a different active memory: still a duplicate.
+    let StoreOutcome::Duplicate(dup) = svc.store(superseding("p", P1, &other.id[..8]))? else {
+        return Err("no debía reemplazar: otra vigente dice lo mismo".into());
+    };
+    assert_ne!(dup.memory.id, other.id);
+    Ok(())
+}
+
+#[test]
+fn superseding_accepts_the_short_id() -> Result<(), TestError> {
+    let (_d, mut svc) = service(None)?;
+    let old = put(&mut svc, "p", "La cola de pagos usa SQS FIFO.", None)?;
+    let new = stored(svc.store(superseding(
+        "p",
+        "La cola de pagos pasa a Kafka por volumen.",
+        &old.id[..8],
+    ))?)?;
+    let history = find_with_history(&svc, "p", "cola de pagos")?;
+    assert!(history.iter().any(
+        |h| h.memory.id == old.id && h.memory.superseded_by.as_deref() == Some(new.id.as_str())
+    ));
+    Ok(())
+}
+
+#[test]
+fn superseding_needs_an_active_memory_of_the_same_project() -> Result<(), TestError> {
+    let (_d, mut svc) = service(None)?;
+    let other_project = put(&mut svc, "q", "La cola de pagos usa SQS FIFO.", None)?;
+    let old = put(&mut svc, "p", "El despliegue es manual.", None)?;
+    stored(svc.store(superseding("p", "El despliegue es automático.", &old.id))?)?;
+
+    for target in ["no-such-id", other_project.id.as_str(), old.id.as_str()] {
+        let res = svc.store(superseding("p", "Texto nuevo sin relación alguna.", target));
+        assert!(
+            matches!(res, Err(MemoryError::InvalidInput(_))),
+            "{target} debía rechazarse"
+        );
+    }
+    assert_eq!(
+        find(&svc, "p", "Texto nuevo sin relación", 5, None)?.len(),
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn duplicate_check_ignores_superseded_and_trashed_memories() -> Result<(), TestError> {
+    let (_d, mut svc) = service(None)?;
+    let first = put(&mut svc, "p", P1, None)?;
+    stored(svc.store(superseding("p", P2, &first.id))?)?;
+    let outcome = checked(&mut svc, "p", P1, Kind::Project, false)?;
+    assert!(matches!(outcome, StoreOutcome::Stored(_)));
+
+    let trashed = put(&mut svc, "p", P3, None)?;
+    assert!(svc.delete(&trashed.id)?);
+    let outcome = checked(&mut svc, "p", P3, Kind::Project, false)?;
+    assert!(matches!(outcome, StoreOutcome::Stored(_)));
+    Ok(())
+}
+
+#[test]
+fn delete_sends_to_the_trash_and_restore_brings_it_back() -> Result<(), TestError> {
+    let (_d, mut svc) = service(None)?;
+    let m = put(&mut svc, "p", "alpha deploy guide", None)?;
+    assert!(svc.delete(&m.id[..8])?);
+    assert!(find(&svc, "p", "alpha deploy guide", 5, None)?.is_empty());
+    assert!(find_with_history(&svc, "p", "alpha deploy guide")?.is_empty());
+    // Already in the trash.
+    assert!(!svc.delete(&m.id)?);
+
+    let restored = svc.update(
+        &m.id,
+        MemoryChanges {
+            restore: true,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(restored.status, Status::Active);
+    assert_eq!(restored.deleted_at, None);
+    assert_eq!(find(&svc, "p", "alpha deploy guide", 5, None)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn purge_erases_for_good() -> Result<(), TestError> {
+    let (_d, mut svc) = service(None)?;
+    let m = put(&mut svc, "p", "alpha deploy guide", None)?;
+    assert!(svc.purge(&m.id)?);
+    assert!(!svc.purge(&m.id)?);
+    let res = svc.update(
+        &m.id,
+        MemoryChanges {
+            restore: true,
+            ..Default::default()
+        },
+    );
+    assert!(matches!(res, Err(MemoryError::InvalidInput(_))));
+    Ok(())
+}
+
+#[test]
+fn a_trashed_memory_cannot_be_edited_without_restoring_it() -> Result<(), TestError> {
+    let (_d, mut svc) = service(None)?;
+    let m = put(&mut svc, "p", "alpha deploy guide", None)?;
+    svc.delete(&m.id)?;
+    let res = svc.update(
+        &m.id,
+        MemoryChanges {
+            content: Some("beta deploy guide".into()),
+            ..Default::default()
+        },
+    );
+    match res {
+        Err(MemoryError::InvalidInput(msg)) => assert!(msg.contains("papelera"), "{msg}"),
+        other => return Err(format!("esperaba InvalidInput, llegó {other:?}").into()),
+    }
+    // Restoring and editing in one call is fine.
+    let edited = svc.update(
+        &m.id,
+        MemoryChanges {
+            content: Some("beta deploy guide".into()),
+            restore: true,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(edited.status, Status::Active);
+    assert_eq!(find(&svc, "p", "beta deploy guide", 5, None)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn restoring_a_superseded_memory_makes_it_active_again() -> Result<(), TestError> {
+    let (_d, mut svc) = service(None)?;
+    let old = put(&mut svc, "p", "El despliegue es manual.", None)?;
+    stored(svc.store(superseding("p", "La base de datos es Postgres.", &old.id))?)?;
+    let restored = svc.update(
+        &old.id,
+        MemoryChanges {
+            restore: true,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(restored.status, Status::Active);
+    assert_eq!(restored.superseded_by, None);
+    assert_eq!(find(&svc, "p", "despliegue manual", 5, None)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn update_sets_and_clears_the_rejected_flag() -> Result<(), TestError> {
+    let (_d, mut svc) = service(None)?;
+    let m = put(&mut svc, "p", "Evaluamos Kafka para pagos y no va.", None)?;
+    let flagged = svc.update(
+        &m.id[..8],
+        MemoryChanges {
+            rejected: Some(true),
+            ..Default::default()
+        },
+    )?;
+    assert!(flagged.rejected);
+    assert_eq!(flagged.id, m.id);
+    let cleared = svc.update(
+        &m.id,
+        MemoryChanges {
+            rejected: Some(false),
+            ..Default::default()
+        },
+    )?;
+    assert!(!cleared.rejected);
+    Ok(())
 }
 
 #[test]
@@ -409,6 +662,8 @@ fn checked(
         kind,
         metadata: None,
         force,
+        supersedes: None,
+        rejected: false,
     })
 }
 
@@ -555,6 +810,7 @@ fn search_filters_by_kind() -> Result<(), TestError> {
     let filter = SearchFilter {
         metadata: None,
         kind: Some(Kind::Decision),
+        ..Default::default()
     };
     let hits = svc.search("p", "usamos SQS para la cola", 10, &filter)?;
     assert_eq!(hits.len(), 1);
@@ -616,6 +872,7 @@ fn import_skips_existing_id_and_same_content() -> Result<(), TestError> {
         &SearchFilter {
             metadata: None,
             kind: Some(Kind::Gotcha),
+            ..Default::default()
         },
     )?;
     assert_eq!(hits.len(), 1);

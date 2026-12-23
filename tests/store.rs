@@ -2,7 +2,7 @@ mod common;
 
 use common::{memory, temp_store, TestError};
 use memory_tool::domain::error::MemoryError;
-use memory_tool::domain::models::Kind;
+use memory_tool::domain::models::{Kind, Status};
 use memory_tool::infrastructure::store::{ListFilter, Store};
 use serde_json::json;
 use std::time::Duration;
@@ -14,7 +14,7 @@ fn emb(dim: usize) -> Vec<f32> {
 #[test]
 fn open_creates_schema_and_records_model() -> Result<(), TestError> {
     let (dir, store) = temp_store("test-hash", 4)?;
-    assert_eq!(store.schema_version()?, 2);
+    assert_eq!(store.schema_version()?, 3);
     assert_eq!(store.stored_model()?, Some("test-hash".to_string()));
     assert!(dir.path().join("nested").join("memory.db").exists());
     Ok(())
@@ -207,7 +207,7 @@ fn migrates_v1_database_keeping_memories() -> Result<(), TestError> {
     let path = dir.path().join("memory.db");
     create_v1_db(&path)?;
     let store = Store::open(&path, "test-hash", 4)?;
-    assert_eq!(store.schema_version()?, 2);
+    assert_eq!(store.schema_version()?, 3);
     let expected = [Kind::Decision, Kind::Project, Kind::Project];
     for (i, kind) in expected.iter().enumerate() {
         let m = store.get_memory(&format!("m{i}"))?.ok_or("missing")?;
@@ -237,7 +237,7 @@ fn concurrent_v1_migration_runs_once() -> Result<(), TestError> {
         })
         .collect();
     for h in handles {
-        assert_eq!(h.join().map_err(|_| "thread panicked")??, 2);
+        assert_eq!(h.join().map_err(|_| "thread panicked")??, 3);
     }
     Ok(())
 }
@@ -271,7 +271,7 @@ fn open_existing_ignores_model() -> Result<(), TestError> {
     drop(store);
     let path = dir.path().join("nested").join("memory.db");
     let store = Store::open_existing(&path, Duration::from_millis(500))?.ok_or("none")?;
-    assert_eq!(store.schema_version()?, 2);
+    assert_eq!(store.schema_version()?, 3);
     assert_eq!(store.stored_model()?, Some("a".to_string()));
     Ok(())
 }
@@ -337,6 +337,7 @@ fn list_filters_and_orders() -> Result<(), TestError> {
         project_id: Some("A".into()),
         kind: Some(Kind::Decision),
         limit: Some(1),
+        ..Default::default()
     })?;
     assert_eq!(limited.len(), 1);
     assert_eq!(limited[0].id, ids[1]);
@@ -374,6 +375,7 @@ fn rows_written_by_v1_binary_are_readable() -> Result<(), TestError> {
         project_id: Some("A".into()),
         kind: None,
         limit: None,
+        ..Default::default()
     })?;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].updated_at, listed[0].created_at);
@@ -408,7 +410,7 @@ fn open_existing_migrates_v1_database() -> Result<(), TestError> {
     let path = dir.path().join("memory.db");
     create_v1_db(&path)?;
     let store = Store::open_existing(&path, Duration::from_millis(500))?.ok_or("none")?;
-    assert_eq!(store.schema_version()?, 2);
+    assert_eq!(store.schema_version()?, 3);
     assert_eq!(
         store.get_memory("m0")?.ok_or("missing")?.kind,
         Kind::Decision
@@ -435,7 +437,7 @@ fn migration_backs_up_the_v1_database_first() -> Result<(), TestError> {
     let path = dir.path().join("memory.db");
     create_v1_db(&path)?;
     let store = Store::open(&path, "test-hash", 4)?;
-    assert_eq!(store.schema_version()?, 2);
+    assert_eq!(store.schema_version()?, 3);
     drop(store);
 
     let backup = dir.path().join("memory.db.v1.bak");
@@ -461,7 +463,7 @@ fn open_existing_backs_up_before_migrating() -> Result<(), TestError> {
     let path = dir.path().join("memory.db");
     create_v1_db(&path)?;
     let store = Store::open_existing(&path, Duration::from_millis(500))?.ok_or("none")?;
-    assert_eq!(store.schema_version()?, 2);
+    assert_eq!(store.schema_version()?, 3);
     drop(store);
     assert_eq!(user_version(&dir.path().join("memory.db.v1.bak"))?, 1);
     Ok(())
@@ -506,7 +508,7 @@ fn concurrent_migration_backs_up_the_old_schema() -> Result<(), TestError> {
         })
         .collect();
     for h in handles {
-        assert_eq!(h.join().map_err(|_| "thread panicked")??, 2);
+        assert_eq!(h.join().map_err(|_| "thread panicked")??, 3);
     }
     assert_eq!(user_version(&dir.path().join("memory.db.v1.bak"))?, 1);
     Ok(())
@@ -519,11 +521,11 @@ fn database_from_a_newer_version_is_refused_untouched() -> Result<(), TestError>
     let path = dir.path().join("nested").join("memory.db");
     {
         let conn = rusqlite::Connection::open(&path)?;
-        conn.pragma_update(None, "user_version", 3)?;
+        conn.pragma_update(None, "user_version", 4)?;
     }
     match Store::open(&path, "test-hash", 4) {
         Err(MemoryError::Storage(msg)) => {
-            assert!(msg.contains("v3"), "{msg}");
+            assert!(msg.contains("v4"), "{msg}");
             assert!(msg.contains("actualiza memory-tool"), "{msg}");
         }
         other => panic!("esperaba Storage, llegó {:?}", other.map(|_| ())),
@@ -532,8 +534,252 @@ fn database_from_a_newer_version_is_refused_untouched() -> Result<(), TestError>
         Store::open_existing(&path, Duration::from_millis(500)),
         Err(MemoryError::Storage(_))
     ));
-    assert_eq!(user_version(&path)?, 3);
+    assert_eq!(user_version(&path)?, 4);
     let names = file_names(&dir.path().join("nested"))?;
     assert!(!names.iter().any(|n| n.ends_with(".bak")), "{names:?}");
+    Ok(())
+}
+
+const V2_SQL: &str = "
+ALTER TABLE memories ADD COLUMN kind TEXT NOT NULL DEFAULT 'project'
+  CHECK (kind IN ('project','decision','gotcha','command','preference'));
+ALTER TABLE memories ADD COLUMN updated_at TEXT;
+CREATE INDEX memories_project_kind_idx ON memories(project_id, kind, updated_at);
+";
+
+/// A database as schema v2 left it: one memory per entry, with the given chunks.
+fn create_v2_db(path: &std::path::Path, memories: &[(&str, &[&str])]) -> Result<(), TestError> {
+    let conn = rusqlite::Connection::open(path)?;
+    conn.execute_batch(V1_SQL)?;
+    conn.execute_batch(V2_SQL)?;
+    let emb: Vec<u8> = [0.5_f32; 4].iter().flat_map(|f| f.to_le_bytes()).collect();
+    for (id, chunks) in memories {
+        conn.execute(
+            "INSERT INTO memories(id, project_id, kind, content, metadata, created_at, updated_at) \
+             VALUES (?1,'A','decision',?2,'{}','2026-01-01T00:00:00+00:00','2026-01-01T00:00:00+00:00')",
+            rusqlite::params![id, chunks.join("\n\n")],
+        )?;
+        for (ord, text) in chunks.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO chunks(memory_id, project_id, ord, text, embedding) VALUES (?1,'A',?2,?3,?4)",
+                rusqlite::params![id, ord as i64, text, emb],
+            )?;
+        }
+    }
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES ('embedding_model','test-hash'),('embedding_dimension','4')",
+        [],
+    )?;
+    conn.pragma_update(None, "user_version", 2)?;
+    Ok(())
+}
+
+#[test]
+fn migration_to_v3_marks_fully_discarded_memories_as_rejected() -> Result<(), TestError> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("memory.db");
+    create_v2_db(
+        &path,
+        &[
+            (
+                "kafka",
+                &["Para la cola de pagos descartamos usar Kafka por su costo."],
+            ),
+            ("rabbit", &["SE DESCARTÓ RabbitMQ para la cola de pagos."]),
+            ("sqs", &["La cola de pagos usa SQS FIFO."]),
+            (
+                "postmortem",
+                &[
+                    "Durante el incidente se descartó un problema de DNS.",
+                    "La causa raíz fue un certificado TLS vencido.",
+                ],
+            ),
+        ],
+    )?;
+    let store = Store::open(&path, "test-hash", 4)?;
+    assert_eq!(store.schema_version()?, 3);
+    let rejected = |id: &str| -> Result<bool, TestError> {
+        let m = store.get_memory(id)?.ok_or("missing")?;
+        assert_eq!(m.status, Status::Active);
+        assert_eq!(m.superseded_by, None);
+        assert_eq!(m.deleted_at, None);
+        Ok(m.rejected)
+    };
+    assert!(rejected("kafka")?);
+    assert!(rejected("rabbit")?);
+    assert!(!rejected("sqs")?);
+    // One chunk still reads as a plain answer, so the memory is not a rejection.
+    assert!(!rejected("postmortem")?);
+    assert_eq!(user_version(&dir.path().join("memory.db.v2.bak"))?, 2);
+    Ok(())
+}
+
+#[test]
+fn superseding_hides_the_old_memory_and_links_it() -> Result<(), TestError> {
+    let (_d, mut store) = temp_store("test-hash", 4)?;
+    let old = memory("A", "la cola usa sqs", json!({}));
+    store.insert_memory(&old, &[(old.content.clone(), emb(4))])?;
+    let new = memory("A", "la cola usa kafka", json!({}));
+    store.insert_superseding(&new, &[(new.content.clone(), emb(4))], &old.id)?;
+
+    let old_now = store.get_memory(&old.id)?.ok_or("missing")?;
+    assert_eq!(old_now.status, Status::Superseded);
+    assert_eq!(old_now.superseded_by.as_deref(), Some(new.id.as_str()));
+    assert_eq!(old_now.updated_at, old.updated_at);
+    assert_eq!(
+        store.get_memory(&new.id)?.ok_or("missing")?.status,
+        Status::Active
+    );
+
+    let active: Vec<String> = store
+        .project_chunks("A")?
+        .into_iter()
+        .map(|c| c.memory_id)
+        .collect();
+    assert_eq!(active, vec![new.id.clone()]);
+    assert_eq!(store.project_chunks_with_history("A")?.len(), 2);
+    assert!(store.lexical_search("A", "\"sqs\"", 5)?.is_empty());
+    assert_eq!(
+        store.lexical_search_with_history("A", "\"sqs\"", 5)?.len(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn superseding_is_atomic() -> Result<(), TestError> {
+    let (_d, mut store) = temp_store("test-hash", 4)?;
+    let old = memory("A", "la cola usa sqs", json!({}));
+    store.insert_memory(&old, &[(old.content.clone(), emb(4))])?;
+
+    let bad = memory("A", "la cola usa kafka", json!({}));
+    let res = store.insert_superseding(&bad, &[("x".into(), emb(3))], &old.id);
+    assert!(matches!(res, Err(MemoryError::InvalidInput(_))));
+    let orphan = memory("A", "la cola usa rabbit", json!({}));
+    let res = store.insert_superseding(&orphan, &[("x".into(), emb(4))], "no-such-id");
+    assert!(matches!(res, Err(MemoryError::InvalidInput(_))));
+
+    assert_eq!(
+        store.get_memory(&old.id)?.ok_or("missing")?.status,
+        Status::Active
+    );
+    assert!(store.get_memory(&bad.id)?.is_none());
+    assert!(store.get_memory(&orphan.id)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn trashed_memory_is_hidden_until_restored() -> Result<(), TestError> {
+    let (_d, mut store) = temp_store("test-hash", 4)?;
+    let mut m = memory("A", "borrame pronto", json!({}));
+    store.insert_memory(&m, &[(m.content.clone(), emb(4))])?;
+
+    m.status = Status::Deleted;
+    m.deleted_at = Some("2026-05-01T00:00:00+00:00".into());
+    store.update_memory(&m, None)?;
+    assert!(store.project_chunks("A")?.is_empty());
+    assert!(store.project_chunks_with_history("A")?.is_empty());
+    assert!(store
+        .lexical_search_with_history("A", "\"borrame\"", 5)?
+        .is_empty());
+    assert!(store.list_memories(&ListFilter::default())?.is_empty());
+    let trash = store.list_memories(&ListFilter {
+        statuses: vec![Status::Deleted],
+        ..Default::default()
+    })?;
+    assert_eq!(trash, vec![m.clone()]);
+
+    m.status = Status::Active;
+    m.deleted_at = None;
+    store.update_memory(&m, None)?;
+    assert_eq!(store.project_chunks("A")?.len(), 1);
+    assert_eq!(store.list_memories(&ListFilter::default())?, vec![m]);
+    Ok(())
+}
+
+#[test]
+fn purge_removes_only_trash_older_than_the_cutoff() -> Result<(), TestError> {
+    let (_d, mut store) = temp_store("test-hash", 4)?;
+    let mut ids = Vec::new();
+    for (text, deleted_at) in [
+        ("vieja en papelera", Some("2026-01-01T00:00:00+00:00")),
+        ("reciente en papelera", Some("2026-03-01T00:00:00+00:00")),
+        ("vigente", None),
+    ] {
+        let mut m = memory("A", text, json!({}));
+        if let Some(at) = deleted_at {
+            m.status = Status::Deleted;
+            m.deleted_at = Some(at.into());
+        }
+        store.insert_memory(&m, &[(text.into(), emb(4))])?;
+        ids.push(m.id);
+    }
+    assert_eq!(store.purge_deleted("2026-02-01T00:00:00+00:00")?, 1);
+    assert!(store.get_memory(&ids[0])?.is_none());
+    assert!(store.chunks_by_ids(&[1])?.is_empty());
+    assert!(store.get_memory(&ids[1])?.is_some());
+    assert!(store.get_memory(&ids[2])?.is_some());
+    assert_eq!(store.purge_deleted("2026-02-01T00:00:00+00:00")?, 0);
+    Ok(())
+}
+
+#[test]
+fn rejected_flag_round_trips() -> Result<(), TestError> {
+    let (_d, mut store) = temp_store("test-hash", 4)?;
+    let mut m = memory("A", "descartamos kafka", json!({}));
+    m.rejected = true;
+    store.insert_memory(&m, &[(m.content.clone(), emb(4))])?;
+    assert!(store.get_memory(&m.id)?.ok_or("missing")?.rejected);
+    assert!(store.project_chunks("A")?[0].rejected);
+    m.rejected = false;
+    store.update_memory(&m, None)?;
+    assert!(!store.project_chunks("A")?[0].rejected);
+    Ok(())
+}
+
+#[test]
+fn id_prefix_resolves_only_when_unique() -> Result<(), TestError> {
+    let (_d, mut store) = temp_store("test-hash", 4)?;
+    for id in ["aaaa1111-x1", "aaaa1111-x2", "bbbb3333-x3"] {
+        let mut m = memory("A", id, json!({}));
+        m.id = id.into();
+        store.insert_memory(&m, &[(id.into(), emb(4))])?;
+    }
+    assert_eq!(
+        store.resolve_id("bbbb3333-x3")?.as_deref(),
+        Some("bbbb3333-x3")
+    );
+    assert_eq!(
+        store.resolve_id("bbbb3333")?.as_deref(),
+        Some("bbbb3333-x3")
+    );
+    assert_eq!(store.resolve_id("cccc0000")?, None);
+    assert!(matches!(
+        store.resolve_id("aaaa1111"),
+        Err(MemoryError::InvalidInput(_))
+    ));
+    // Fewer than 8 characters is too little to identify a memory.
+    assert_eq!(store.resolve_id("bbbb")?, None);
+    // LIKE wildcards in the text are taken literally.
+    assert_eq!(store.resolve_id("%%%%%%%%")?, None);
+    Ok(())
+}
+
+#[test]
+fn opening_purges_trash_older_than_thirty_days() -> Result<(), TestError> {
+    let (dir, mut store) = temp_store("test-hash", 4)?;
+    let mut old = memory("A", "papelera vieja", json!({}));
+    old.status = Status::Deleted;
+    old.deleted_at = Some((chrono::Utc::now() - chrono::Duration::days(31)).to_rfc3339());
+    let mut recent = memory("A", "papelera reciente", json!({}));
+    recent.status = Status::Deleted;
+    recent.deleted_at = Some((chrono::Utc::now() - chrono::Duration::days(29)).to_rfc3339());
+    for m in [&old, &recent] {
+        store.insert_memory(m, &[(m.content.clone(), emb(4))])?;
+    }
+    drop(store);
+    let store = Store::open(&dir.path().join("nested").join("memory.db"), "test-hash", 4)?;
+    assert!(store.get_memory(&old.id)?.is_none());
+    assert!(store.get_memory(&recent.id)?.is_some());
     Ok(())
 }

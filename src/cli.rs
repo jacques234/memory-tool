@@ -1,5 +1,5 @@
-//! Command line: `mcp`, `setup`, `uninstall`, `doctor`, `store`, `search`, `list`, `export`,
-//! `import` and `context`.
+//! Command line: `mcp`, `setup`, `uninstall`, `doctor`, `store`, `search`, `list`, `restore`,
+//! `purge`, `export`, `import` and `context`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
 use crate::domain::error::MemoryError;
-use crate::domain::models::Kind;
+use crate::domain::models::{Kind, Status};
 use crate::infrastructure::agents::{configure, restart_note, Agent, RemovalOutcome, SetupOutcome};
 use crate::infrastructure::doctor::{passed, run_checks, Level};
 use crate::infrastructure::hooks::{
@@ -81,6 +81,12 @@ enum Command {
         /// Store even if a very similar memory exists
         #[arg(long)]
         force: bool,
+        /// Id of the active memory this one replaces (kept as history)
+        #[arg(long)]
+        supersedes: Option<String>,
+        /// The memory records an alternative that was turned down
+        #[arg(long)]
+        rejected: bool,
     },
     /// Search memories
     Search {
@@ -92,6 +98,9 @@ enum Command {
         /// Only memories of this type
         #[arg(long)]
         kind: Option<String>,
+        /// Also search memories that were replaced by a newer one
+        #[arg(long)]
+        include_superseded: bool,
     },
     /// List memories (no models needed)
     List {
@@ -104,7 +113,18 @@ enum Command {
         kind: Option<String>,
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// active (default), superseded (replaced) or deleted (the trash)
+        #[arg(long)]
+        status: Option<String>,
     },
+    /// Bring a memory back from the trash, or make a replaced one active again
+    /// (no models needed)
+    Restore {
+        /// Id of the memory, or its first 8 characters
+        id: String,
+    },
+    /// Empty the trash now instead of waiting 30 days (no models needed)
+    Purge,
     /// Export memories to a JSON file (no models needed)
     Export {
         file: PathBuf,
@@ -165,25 +185,45 @@ pub fn run() -> Result<(), MemoryError> {
             metadata,
             kind,
             force,
+            supersedes,
+            rejected,
         } => run_store(
             &text,
             project.as_deref(),
             metadata.as_deref(),
             kind.as_deref(),
             force,
+            supersedes.as_deref(),
+            rejected,
         ),
         Command::Search {
             query,
             project,
             limit,
             kind,
-        } => run_search(&query, project.as_deref(), limit, kind.as_deref()),
+            include_superseded,
+        } => run_search(
+            &query,
+            project.as_deref(),
+            limit,
+            kind.as_deref(),
+            include_superseded,
+        ),
         Command::List {
             project,
             all,
             kind,
             limit,
-        } => run_list(project.as_deref(), all, kind.as_deref(), limit),
+            status,
+        } => run_list(
+            project.as_deref(),
+            all,
+            kind.as_deref(),
+            limit,
+            status.as_deref(),
+        ),
+        Command::Restore { id } => run_restore(&id),
+        Command::Purge => run_purge(),
         Command::Export { file, project } => run_export(&file, project.as_deref()),
         Command::Import { file } => run_import(&file),
         Command::Context { .. } => Ok(()),
@@ -368,6 +408,8 @@ fn run_store(
     metadata: Option<&str>,
     kind: Option<&str>,
     force: bool,
+    supersedes: Option<&str>,
+    rejected: bool,
 ) -> Result<(), MemoryError> {
     let kind = parse_kind(kind)?.unwrap_or_default();
     let metadata = metadata
@@ -385,6 +427,8 @@ fn run_store(
         kind,
         metadata,
         force,
+        supersedes,
+        rejected,
     })?;
     match outcome {
         StoreOutcome::Stored(memory) => print_json(&serde_json::to_value(&memory).map_err(io_err)?),
@@ -404,6 +448,7 @@ fn run_search(
     project: Option<&str>,
     limit: usize,
     kind: Option<&str>,
+    include_superseded: bool,
 ) -> Result<(), MemoryError> {
     let kind = parse_kind(kind)?;
     let cwd = std::env::current_dir().map_err(io_err)?;
@@ -415,6 +460,7 @@ fn run_search(
         limit,
         &SearchFilter {
             kind,
+            include_superseded,
             ..Default::default()
         },
     )?;
@@ -443,8 +489,10 @@ fn run_list(
     all: bool,
     kind: Option<&str>,
     limit: usize,
+    status: Option<&str>,
 ) -> Result<(), MemoryError> {
     let kind = parse_kind(kind)?;
+    let statuses = status.map(Status::parse).transpose()?.into_iter().collect();
     let Some(store) = Store::open_existing(&db_path(&data_dir()?), BUSY_TIMEOUT)? else {
         println!("No hay memorias.");
         return Ok(());
@@ -459,6 +507,7 @@ fn run_list(
         project_id,
         kind,
         limit: Some(limit),
+        statuses,
     })?;
     if memories.is_empty() {
         println!("No hay memorias.");
@@ -478,6 +527,36 @@ fn run_list(
             first_line_truncated(&m.content)
         );
     }
+    Ok(())
+}
+
+fn run_restore(id: &str) -> Result<(), MemoryError> {
+    let missing = || MemoryError::InvalidInput(format!("no existe la memoria {id}"));
+    let mut store =
+        Store::open_existing(&db_path(&data_dir()?), BUSY_TIMEOUT)?.ok_or_else(missing)?;
+    let full = store.resolve_id(id)?.ok_or_else(missing)?;
+    let mut memory = store.get_memory(&full)?.ok_or_else(missing)?;
+    if memory.status == Status::Active {
+        println!("La memoria {full} ya está vigente.");
+        return Ok(());
+    }
+    memory.status = Status::Active;
+    memory.superseded_by = None;
+    memory.deleted_at = None;
+    store.update_memory(&memory, None)?;
+    println!("Restaurada: {full}");
+    Ok(())
+}
+
+/// A cutoff later than any `deleted_at`, so the whole trash is purged.
+const PURGE_EVERYTHING: &str = "9999-12-31T23:59:59+00:00";
+
+fn run_purge() -> Result<(), MemoryError> {
+    let purged = match Store::open_existing(&db_path(&data_dir()?), BUSY_TIMEOUT)? {
+        Some(mut store) => store.purge_deleted(PURGE_EVERYTHING)?,
+        None => 0,
+    };
+    println!("Papelera vaciada: {purged} memorias borradas.");
     Ok(())
 }
 
@@ -566,6 +645,7 @@ fn context_text(project: Option<&str>) -> Result<String, MemoryError> {
         project_id: Some(project_id.clone()),
         kind: None,
         limit: None,
+        ..Default::default()
     })?;
     Ok(render_context(&project_id, &memories, CONTEXT_BUDGET))
 }
@@ -651,6 +731,58 @@ mod tests {
         ));
         assert!(parse(&["uninstall", "codex", "--delete-data"]).is_none());
         assert!(parse(&["uninstall", "--delete-data", "kiro"]).is_none());
+    }
+
+    #[test]
+    fn store_takes_the_memory_it_replaces_and_the_rejected_flag() {
+        match parse(&["store", "texto", "--supersedes", "abcd1234", "--rejected"]) {
+            Some(Command::Store {
+                supersedes,
+                rejected,
+                ..
+            }) => {
+                assert_eq!(supersedes.as_deref(), Some("abcd1234"));
+                assert!(rejected);
+            }
+            _ => panic!("store debía aceptarse"),
+        }
+        assert!(matches!(
+            parse(&["store", "texto"]),
+            Some(Command::Store {
+                supersedes: None,
+                rejected: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn search_history_is_opt_in() {
+        assert!(matches!(
+            parse(&["search", "cola"]),
+            Some(Command::Search {
+                include_superseded: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&["search", "cola", "--include-superseded"]),
+            Some(Command::Search {
+                include_superseded: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn restore_needs_an_id_and_purge_takes_none() {
+        assert!(matches!(
+            parse(&["restore", "abcd1234"]),
+            Some(Command::Restore { id }) if id == "abcd1234"
+        ));
+        assert!(parse(&["restore"]).is_none());
+        assert!(matches!(parse(&["purge"]), Some(Command::Purge)));
+        assert!(parse(&["purge", "abcd1234"]).is_none());
     }
 
     #[test]

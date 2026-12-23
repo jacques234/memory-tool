@@ -136,6 +136,7 @@ fn seed(
             metadata: json!({}),
             created_at: now.clone(),
             updated_at: now,
+            ..Default::default()
         };
         let mut v = vec![0.0_f32; EMBEDDING_DIMENSION];
         v[0] = 1.0;
@@ -238,5 +239,124 @@ fn list_shows_kind_and_short_id() -> TestResult {
         .args(["list", "--all", "--kind", "nota"])
         .output()?;
     assert!(!bad.status.success());
+    Ok(())
+}
+
+/// Seeds one memory of project "x" with the given status and returns its id.
+fn seed_status(
+    home: &std::path::Path,
+    content: &str,
+    status: memory_tool::domain::models::Status,
+) -> Result<String, Box<dyn std::error::Error>> {
+    use memory_tool::domain::models::{Kind, Memory, Status};
+    use memory_tool::infrastructure::models::{EMBEDDING_DIMENSION, EMBEDDING_MODEL_ID};
+    use memory_tool::infrastructure::paths::db_path;
+    use memory_tool::infrastructure::store::Store;
+    let mut store = Store::open(&db_path(home), EMBEDDING_MODEL_ID, EMBEDDING_DIMENSION)?;
+    let now = chrono::Utc::now().to_rfc3339();
+    let memory = Memory {
+        id: uuid::Uuid::new_v4().to_string(),
+        project_id: "x".into(),
+        kind: Kind::Decision,
+        content: content.to_string(),
+        metadata: json!({}),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        status,
+        deleted_at: (status == Status::Deleted).then_some(now),
+        ..Default::default()
+    };
+    let mut v = vec![0.0_f32; EMBEDDING_DIMENSION];
+    v[0] = 1.0;
+    store.insert_memory(&memory, &[(content.to_string(), v)])?;
+    Ok(memory.id)
+}
+
+fn stdout_of(home: &std::path::Path, args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
+    let output = command(home).args(args).output()?;
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+#[test]
+fn list_shows_only_active_unless_a_status_is_asked() -> TestResult {
+    use memory_tool::domain::models::Status;
+    let home = tempfile::tempdir()?;
+    seed_status(home.path(), "la cola usa kafka", Status::Active)?;
+    seed_status(home.path(), "la cola usa sqs", Status::Superseded)?;
+    seed_status(home.path(), "nota tirada", Status::Deleted)?;
+
+    let active = stdout_of(home.path(), &["list", "--project", "x"])?;
+    assert_eq!(active.lines().count(), 1, "{active}");
+    assert!(active.contains("la cola usa kafka"));
+
+    let replaced = stdout_of(
+        home.path(),
+        &["list", "--project", "x", "--status", "superseded"],
+    )?;
+    assert_eq!(replaced.lines().count(), 1, "{replaced}");
+    assert!(replaced.contains("la cola usa sqs"));
+
+    let trash = stdout_of(home.path(), &["list", "--all", "--status", "deleted"])?;
+    assert_eq!(trash.lines().count(), 1, "{trash}");
+    assert!(trash.contains("nota tirada"));
+
+    let bad = command(home.path())
+        .args(["list", "--project", "x", "--status", "archivada"])
+        .output()?;
+    assert!(!bad.status.success());
+    Ok(())
+}
+
+#[test]
+fn restore_brings_a_memory_back_by_its_short_id() -> TestResult {
+    use memory_tool::domain::models::Status;
+    let home = tempfile::tempdir()?;
+    let trashed = seed_status(home.path(), "nota tirada", Status::Deleted)?;
+    let replaced = seed_status(home.path(), "la cola usa sqs", Status::Superseded)?;
+
+    for id in [&trashed, &replaced] {
+        let short: String = id.chars().take(8).collect();
+        let out = stdout_of(home.path(), &["restore", &short])?;
+        assert!(out.contains(id.as_str()), "{out}");
+    }
+    let active = stdout_of(home.path(), &["list", "--project", "x"])?;
+    assert_eq!(active.lines().count(), 2, "{active}");
+
+    let missing = command(home.path())
+        .args(["restore", "no-such-id"])
+        .output()?;
+    assert!(!missing.status.success());
+    Ok(())
+}
+
+#[test]
+fn purge_empties_the_trash_and_nothing_else() -> TestResult {
+    use memory_tool::domain::models::Status;
+    let home = tempfile::tempdir()?;
+    seed_status(home.path(), "la cola usa kafka", Status::Active)?;
+    seed_status(home.path(), "la cola usa sqs", Status::Superseded)?;
+    seed_status(home.path(), "nota tirada", Status::Deleted)?;
+    seed_status(home.path(), "otra nota tirada", Status::Deleted)?;
+
+    let out = stdout_of(home.path(), &["purge"])?;
+    assert!(out.contains('2'), "{out}");
+    let trash = stdout_of(home.path(), &["list", "--all", "--status", "deleted"])?;
+    assert_eq!(trash.trim(), "No hay memorias.");
+    assert_eq!(
+        stdout_of(home.path(), &["list", "--project", "x"])?
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(
+        stdout_of(
+            home.path(),
+            &["list", "--project", "x", "--status", "superseded"]
+        )?
+        .lines()
+        .count(),
+        1
+    );
     Ok(())
 }
