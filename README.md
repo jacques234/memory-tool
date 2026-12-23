@@ -26,7 +26,7 @@ memory-tool setup claude-code    # or: codex, kiro
 
 `setup` downloads the models once (about 432 MB) and then configures the agent. When it finishes, restart the agent so it loads the server, and check the result with `memory-tool doctor`.
 
-**When upgrading from an earlier version:** before the first run of the new version, close every agent session (Claude Code, Codex, Kiro Crew) and back up `~/.memory-tool/memory.db` (and `memory.db-wal` / `memory.db-shm` if they exist). The database is migrated to a new format that earlier versions cannot read correctly.
+**Upgrading:** run the installer again (or `cargo install` again); you do not need to repeat `setup`. Close your agent sessions first: on Windows the binary is locked while it is in use. When a new version changes the database format, its first run saves a copy of the old database as `~/.memory-tool/memory.db.v<N>.bak` (`N` is the old format number) and only then migrates `memory.db`; if the copy cannot be written, nothing is migrated. To go back to an older version, close the agents, install that version and put the copy back as `memory.db` (delete `memory.db-wal` and `memory.db-shm` if they exist). A version that finds a database newer than itself refuses to open it instead of misreading it. Versions up to 0.1.1 do neither: they make no copy and do not detect a newer database.
 
 **Windows requirement:** the binary uses the Visual C++ 2015-2022 runtime (x64). If you do not have it installed:
 
@@ -85,6 +85,7 @@ The instruction blocks sit between `<!-- memory-tool:start -->` and `<!-- memory
 
 - `memory-tool mcp`: MCP server over stdio (the agent starts it). It never downloads models.
 - `memory-tool setup <agent>`: downloads the models, configures the agent and installs the hook and the instructions.
+- `memory-tool uninstall [agent] [--delete-data]`: undoes `setup` for one agent, or for all of them if you do not name one. It keeps your memories and the models unless you pass `--delete-data` (see Uninstalling).
 - `memory-tool doctor [--download]`: checks the installation (data folder, database, FTS5, that the embedding model and the re-ranker load, agents, hooks and instructions, `project_id`). It creates the data folder and the database if they are missing, but only downloads models with `--download`. It exits with an error if something fails; a warning (for example, no agent configured) does not count as a failure.
 - `memory-tool store "text" [--project P] [--metadata '{"k":"v"}'] [--kind K] [--force]`: saves a memory (see Kinds and Duplicates).
 - `memory-tool search "query" [--project P] [--limit N] [--kind K]`: searches memories.
@@ -157,15 +158,26 @@ cargo test --release -- --ignored   # includes the benchmark and the duplicate c
 
 Close your agent sessions first (on Windows the binary is locked while it is in use).
 
-1. Remove the `memory-tool` entry from each agent you configured:
-   - **Claude Code:** `claude mcp remove memory-tool --scope user`. If you do not have the `claude` CLI, close Claude Code and delete the `"memory-tool"` key inside `"mcpServers"` in `~/.claude.json`.
-   - **Codex:** `codex mcp remove memory-tool`, or delete the `[mcp_servers.memory-tool]` table from `~/.codex/config.toml`.
-   - **Kiro:** delete the `"memory-tool"` key inside `"mcpServers"` in `~/.kiro/settings/mcp.json`.
-2. Remove the session-start hook and the instructions:
-   - **Claude Code:** in `~/.claude/settings.json`, delete from `hooks.SessionStart` the group whose command is `memory-tool context` or the absolute-path form `"<path>/memory-tool.exe" context` (leave the others). In `~/.claude/CLAUDE.md`, delete the block between `<!-- memory-tool:start -->` and `<!-- memory-tool:end -->`, markers included.
-   - **Codex:** in `~/.codex/config.toml`, delete the `[[hooks.SessionStart]]` whose command is `memory-tool context` or the absolute-path form `"<path>/memory-tool.exe" context`. In `~/.codex/AGENTS.md`, delete the block between the same markers.
-   - **Kiro Crew:** delete the `AgentSpawn` hook in the Crew panel (Agent Capabilities → Hooks) and, if you want, `~/.kiro/steering/memory-tool.md` (`setup` only creates it if it did not exist).
-3. Delete the binary: `~/.cargo/bin/memory-tool` (`memory-tool.exe` on Windows), or `cargo uninstall memory-tool` if you installed it with `cargo`.
-4. Delete the data folder `~/.memory-tool` (or the one in `MEMORY_TOOL_HOME`): it holds `memory.db` and the models.
-5. If you had `HF_HOME` set, the models are in that Hugging Face cache and not in `~/.memory-tool/models`. Delete only its `models--Xenova--multilingual-e5-small`, `models--intfloat--multilingual-e5-small` and `models--jinaai--jina-reranker-v2-base-multilingual` folders; the rest may belong to other tools.
-6. `setup` left a copy of the original of each agent file it edited directly: `~/.claude.json.bak`, `~/.claude/settings.json.bak`, `~/.claude/CLAUDE.md.bak`, `~/.codex/config.toml.bak`, `~/.codex/AGENTS.md.bak` or `~/.kiro/settings/mcp.json.bak`. Delete them when you no longer need them (do not restore them over the current files: they may be old).
+```bash
+memory-tool uninstall                # every agent; keeps your memories and the models
+memory-tool uninstall codex          # only one agent: claude-code, codex or kiro
+memory-tool uninstall --delete-data  # every agent, and also deletes the memories and the models
+```
+
+`uninstall` undoes what `setup` did, with the same guarantees: it does not touch other entries, saves `<file>.bak` the first time it changes a file, writes to a temporary file and renames it over the original, and refuses a file it cannot parse. In that case it leaves the file as it is, carries on with the rest and exits with an error. Running it again is safe: what is already gone is reported as not present.
+
+| Agent | What `uninstall` removes |
+|---|---|
+| `claude-code` | The `memory-tool` server (with `claude mcp remove memory-tool --scope user` if `claude` is on the `PATH`, otherwise from `mcpServers` in `~/.claude.json`), its hooks in `hooks.SessionStart` of `~/.claude/settings.json`, and the instructions block in `~/.claude/CLAUDE.md`. |
+| `codex` | The server (with `codex mcp remove memory-tool` if `codex` is on the `PATH`, otherwise `[mcp_servers.memory-tool]` in `~/.codex/config.toml`), its `[[hooks.SessionStart]]` hooks in `~/.codex/config.toml`, and the instructions block in `~/.codex/AGENTS.md`. |
+| `kiro` | The entry in `~/.kiro/settings/mcp.json`, and `~/.kiro/steering/memory-tool.md` only if it is still exactly what `setup` wrote (if you edited it, it is left alone). The Crew hook cannot be removed from outside: delete the `AgentSpawn` hook in the Crew panel (Agent Capabilities → Hooks). |
+
+Only memory-tool's own hooks are removed, whether the command is `memory-tool context` or the absolute-path form; a hook group that is left empty goes with them. If `CLAUDE.md` or `AGENTS.md` held nothing but the instructions block, the file is deleted. If the block markers are malformed or duplicated, the file is not touched.
+
+**Your data is kept unless you ask.** `uninstall` never deletes memories or models by default. With `--delete-data` it deletes `memory.db` (with `memory.db-wal`, `memory.db-shm` and the `memory.db.v<N>.bak` copies) and the `models` folder from `~/.memory-tool` (or from `MEMORY_TOOL_HOME`), and then the folder itself if nothing else is left in it. The flag only works for a full uninstall, not together with an agent. To keep a copy of your memories first, run `memory-tool export memories.json`.
+
+What is left for you:
+
+1. Delete the binary. `uninstall` prints its path, because a running program cannot delete itself on Windows: `~/.cargo/bin/memory-tool` (`memory-tool.exe` on Windows), or `cargo uninstall memory-tool` if you installed it with `cargo`.
+2. If you had `HF_HOME` set, the models are in that Hugging Face cache and not in `~/.memory-tool/models`, and `--delete-data` does not touch them. Delete only its `models--Xenova--multilingual-e5-small`, `models--intfloat--multilingual-e5-small` and `models--jinaai--jina-reranker-v2-base-multilingual` folders; the rest may belong to other tools.
+3. `setup` and `uninstall` left a copy of the original of each agent file they edited directly: `~/.claude.json.bak`, `~/.claude/settings.json.bak`, `~/.claude/CLAUDE.md.bak`, `~/.codex/config.toml.bak`, `~/.codex/AGENTS.md.bak` or `~/.kiro/settings/mcp.json.bak`. Delete them when you no longer need them (do not restore them over the current files: they may be old).

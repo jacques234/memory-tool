@@ -87,3 +87,10 @@
 - [x] Tests de hooks portables a Unix (los ejecutables falsos necesitan permiso de ejecución).
 - [x] README principal en inglés (`README.md`) con la versión en español en `README.es.md`.
 - [x] Metadatos del paquete en `Cargo.toml` (`license`, `readme`, `keywords`, `categories`).
+
+## Slice 12: Salir y actualizar sin dolor
+
+- [x] `memory-tool uninstall [agente]`: deshace `setup` (servidor MCP, hook de inicio e instrucciones) en un agente o en los tres, con las mismas garantías (no toca entradas ajenas, se niega ante archivos que no puede interpretar, escritura atómica con `.bak`).
+- [x] Los datos se conservan por defecto; `--delete-data` (solo en la desinstalación completa) borra `memory.db`, sus copias y `models/`, y nada más de la carpeta de datos.
+- [x] Copia automática `memory.db.v<N>.bak` antes de migrar el esquema, y error claro ante una base de datos más nueva que el binario.
+- [x] `README.md` y `README.es.md` documentan `uninstall` y la actualización, a la par.
