@@ -5,6 +5,10 @@ edition = "2021"
 rust-version = "1.88"
 description = "Local-first long-term memory for AI agents over MCP"
 repository = "https://github.com/jacques234/memory-tool"
+license = "MIT"
+readme = "README.md"
+keywords = ["mcp", "memory", "ai-agents", "embeddings", "sqlite"]
+categories = ["command-line-utilities", "development-tools"]
 
 [lib]
 name = "memory_tool"
