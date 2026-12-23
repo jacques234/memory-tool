@@ -103,3 +103,11 @@
 - [x] Alternativas rechazadas: marca `rejected` que pone quien guarda; la búsqueda las etiqueta y las ordena después de las aceptadas. Sustituye a la lista de frases en español que tenía `ranking.rs`.
 - [x] Ids cortos (8 caracteres) donde se pide un id; export v2 con historial y sin papelera.
 - [x] `README.md`, `README.es.md`, instrucciones del agente y descripciones de las herramientas al día.
+
+## Slice 14: Memorias globales
+
+- [x] Proyecto reservado `@global` (sin tabla ni migración): `memory_store` con `scope: "global"` y CLI `--global` en `store`, `search` y `list`.
+- [x] Toda búsqueda en un proyecto incluye las globales en el mismo ranking, etiquetadas con `scope: "global"`; también cuentan al detectar duplicados.
+- [x] `memory_update` con `scope: "global"` promueve una memoria de proyecto conservando id y fechas.
+- [x] El contexto de inicio lleva primero una sección global con tope propio (1000 de 4000 caracteres).
+- [x] `README.md`, `README.es.md`, instrucciones del agente y descripciones de las herramientas al día.

@@ -81,9 +81,9 @@ Los bloques de instrucciones van entre `<!-- memory-tool:start -->` y `<!-- memo
 - `memory-tool setup <agente>`: descarga modelos, configura el agente e instala el hook y las instrucciones.
 - `memory-tool uninstall [agente] [--delete-data]`: deshace `setup` en un agente, o en todos si no indicas ninguno. Conserva tus memorias y los modelos salvo que pases `--delete-data` (ver Desinstalar).
 - `memory-tool doctor [--download]`: comprueba la instalación (carpeta de datos, base de datos, FTS5, que el modelo de embeddings y el re-ranker cargan, agentes, hooks e instrucciones, `project_id`). Crea la carpeta de datos y la base de datos si faltan, pero solo descarga modelos con `--download`. Sale con error si algo falla; un aviso (por ejemplo, ningún agente configurado) no cuenta como fallo.
-- `memory-tool store "texto" [--project P] [--metadata '{"k":"v"}'] [--kind K] [--force] [--supersedes ID] [--rejected]`: guarda una memoria (ver Tipos, Vida de una memoria y Duplicados).
-- `memory-tool search "consulta" [--project P] [--limit N] [--kind K] [--include-superseded]`: busca en las memorias vigentes y, con `--include-superseded`, también en las reemplazadas.
-- `memory-tool list [--project P | --all] [--kind K] [--limit N] [--status S]`: lista memorias por fecha de actualización descendente (id corto, fecha, tipo, proyecto con `--all` y primera línea). Por defecto, las memorias vigentes del proyecto actual y 20 resultados; `--status superseded` lista las reemplazadas y `--status deleted` la papelera. No carga modelos.
+- `memory-tool store "texto" [--project P | --global] [--metadata '{"k":"v"}'] [--kind K] [--force] [--supersedes ID] [--rejected]`: guarda una memoria (ver Tipos, Vida de una memoria, Memorias globales y Duplicados).
+- `memory-tool search "consulta" [--project P | --global] [--limit N] [--kind K] [--include-superseded]`: busca en las memorias vigentes del proyecto y en las globales y, con `--include-superseded`, también en las reemplazadas. `--global` busca solo en las globales.
+- `memory-tool list [--project P | --all | --global] [--kind K] [--limit N] [--status S]`: lista memorias por fecha de actualización descendente (id corto, fecha, tipo, proyecto con `--all` y primera línea). Por defecto, las memorias vigentes del proyecto actual y 20 resultados; `--status superseded` lista las reemplazadas y `--status deleted` la papelera; `--global` lista las memorias globales en vez de las del proyecto. No carga modelos.
 - `memory-tool restore <id>`: recupera una memoria de la papelera o vuelve vigente una reemplazada. No carga modelos.
 - `memory-tool purge`: vacía la papelera ahora en vez de esperar 30 días. No carga modelos.
 - `memory-tool export <archivo> [--project P]`: exporta a JSON (todos los proyectos si no pasas `--project`). No carga modelos.
@@ -118,9 +118,20 @@ Donde se pide un id bastan sus primeros 8 caracteres (los que muestran `list` y 
 
 Una base de datos escrita antes de que existieran estos campos (esquema v2) se migra al abrirla, después de guardar una copia en `memory.db.v2.bak`. Todas las memorias quedan `active`, y las que la búsqueda ocultaba porque todo su texto llevaba una frase como "descartamos" o "se descartó" se marcan `rejected`, una sola vez. Corrige una marca equivocada con `memory_update` y `rejected: false`.
 
+### Memorias globales
+
+Una memoria pertenece a un proyecto, salvo las globales, que valen en todos. Son para lo que se cumple en cualquier repositorio: tus preferencias y convenciones, o datos de tu máquina. Un hecho de un proyecto se queda en ese proyecto.
+
+- **Guardar.** `memory_store` con `scope: "global"` (`--global` en la CLI). No hace falta `project_id`.
+- **Buscar.** Toda búsqueda en un proyecto busca también en las memorias globales, en el mismo ranking, y las devuelve etiquetadas con `scope: "global"`. `memory_search` con `scope: "global"` (`search --global`) busca solo en ellas.
+- **Promover.** `memory_update` con `scope: "global"` saca una memoria de su proyecto y conserva su id y sus fechas. No hay vuelta atrás: bórrala y guárdala en el proyecto.
+- **Reemplazar.** Una memoria global se reemplaza con otra global: guarda con `supersedes` y `scope: "global"`.
+
+Se guardan bajo el id de proyecto reservado `@global`, que es el que muestran `list --all` y los archivos exportados; `list --global` lista solo esas.
+
 ### Duplicados y actualización
 
-Si guardas algo casi idéntico (similitud >= 0,94, calibrada con los modelos reales) a una memoria vigente del mismo proyecto, `memory_store` no guarda y responde `stored: false` con `duplicate_of` (id, tipo, contenido y similitud) y un aviso. Si el hecho cambió, vuelve a guardar con `supersedes` y ese id. Si solo corriges el texto, llama a `memory_update` con ese id (acepta `content`, `kind`, `metadata`, `rejected` y `restore`; conserva `id` y fecha de creación). Si es otra cosa, repite con `force: true`. En la CLI, `store` imprime el aviso y sale con código 0; `--force` guarda igualmente.
+Si guardas algo casi idéntico (similitud >= 0,94, calibrada con los modelos reales) a una memoria vigente del mismo proyecto o a una global, `memory_store` no guarda y responde `stored: false` con `duplicate_of` (id, tipo, contenido y similitud) y un aviso. Si el hecho cambió, vuelve a guardar con `supersedes` y ese id. Si solo corriges el texto, llama a `memory_update` con ese id (acepta `content`, `kind`, `metadata`, `rejected` y `restore`; conserva `id` y fecha de creación). Si es otra cosa, repite con `force: true`. En la CLI, `store` imprime el aviso y sale con código 0; `--force` guarda igualmente.
 
 ### Exportar e importar
 
@@ -128,7 +139,7 @@ Si guardas algo casi idéntico (similitud >= 0,94, calibrada con los modelos rea
 
 ### Contexto de inicio (`context`)
 
-Imprime un encabezado y las memorias vigentes del proyecto por prioridad de tipo (`decision`, `preference`, `command`, `gotcha`, `project`) y, dentro de cada tipo, de más reciente a más antigua con las alternativas rechazadas al final y marcadas `(rechazada)`, hasta un presupuesto de 4000 caracteres; lo que no cabe se resume en una línea `(+N memorias más: ...)`. El proyecto sale de `--project`; si no, del campo `cwd` del JSON que el hook recibe por stdin; si no, de `MEMORY_TOOL_PROJECT` o del directorio actual. Si no hay base de datos, proyecto o memorias, no imprime nada.
+Imprime un encabezado, después las memorias globales en una sección propia (como mucho 1000 caracteres, para que nunca desplacen al proyecto) y después las memorias vigentes del proyecto por prioridad de tipo (`decision`, `preference`, `command`, `gotcha`, `project`) y, dentro de cada tipo, de más reciente a más antigua con las alternativas rechazadas al final y marcadas `(rechazada)`, hasta un presupuesto de 4000 caracteres; lo que no cabe se resume en una línea `(+N memorias más: ...)`. El proyecto sale de `--project`; si no, del campo `cwd` del JSON que el hook recibe por stdin; si no, de `MEMORY_TOOL_PROJECT` o del directorio actual. Si no hay base de datos, proyecto o memorias, no imprime nada.
 
 ## Datos
 
@@ -136,7 +147,7 @@ Todo vive en `~/.memory-tool/`: `memory.db` (SQLite) y `models/`. Define `MEMORY
 
 ## project_id
 
-Cada memoria pertenece a un proyecto. Se resuelve así: argumento explícito, luego la variable `MEMORY_TOOL_PROJECT`, luego el nombre de la carpeta que contiene el `.git` más cercano al directorio actual. Si nada aplica, la herramienta devuelve un error pidiendo el `project_id`.
+Cada memoria pertenece a un proyecto, o al reservado `@global` (ver Memorias globales). El proyecto se resuelve así: argumento explícito, luego la variable `MEMORY_TOOL_PROJECT`, luego el nombre de la carpeta que contiene el `.git` más cercano al directorio actual. Si nada aplica, la herramienta devuelve un error pidiendo el `project_id`.
 
 ## Modelos y recursos
 

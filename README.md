@@ -87,9 +87,9 @@ The instruction blocks sit between `<!-- memory-tool:start -->` and `<!-- memory
 - `memory-tool setup <agent>`: downloads the models, configures the agent and installs the hook and the instructions.
 - `memory-tool uninstall [agent] [--delete-data]`: undoes `setup` for one agent, or for all of them if you do not name one. It keeps your memories and the models unless you pass `--delete-data` (see Uninstalling).
 - `memory-tool doctor [--download]`: checks the installation (data folder, database, FTS5, that the embedding model and the re-ranker load, agents, hooks and instructions, `project_id`). It creates the data folder and the database if they are missing, but only downloads models with `--download`. It exits with an error if something fails; a warning (for example, no agent configured) does not count as a failure.
-- `memory-tool store "text" [--project P] [--metadata '{"k":"v"}'] [--kind K] [--force] [--supersedes ID] [--rejected]`: saves a memory (see Kinds, Life of a memory and Duplicates).
-- `memory-tool search "query" [--project P] [--limit N] [--kind K] [--include-superseded]`: searches the active memories, and with `--include-superseded` also the ones that were replaced.
-- `memory-tool list [--project P | --all] [--kind K] [--limit N] [--status S]`: lists memories by update date, newest first (short id, date, kind, project with `--all`, and first line). By default, the active memories of the current project and 20 results; `--status superseded` lists the replaced ones and `--status deleted` the trash. It does not load the models.
+- `memory-tool store "text" [--project P | --global] [--metadata '{"k":"v"}'] [--kind K] [--force] [--supersedes ID] [--rejected]`: saves a memory (see Kinds, Life of a memory, Global memories and Duplicates).
+- `memory-tool search "query" [--project P | --global] [--limit N] [--kind K] [--include-superseded]`: searches the active memories of the project and the global ones, and with `--include-superseded` also the ones that were replaced. `--global` searches only the global ones.
+- `memory-tool list [--project P | --all | --global] [--kind K] [--limit N] [--status S]`: lists memories by update date, newest first (short id, date, kind, project with `--all`, and first line). By default, the active memories of the current project and 20 results; `--status superseded` lists the replaced ones and `--status deleted` the trash; `--global` lists the global memories instead of the project's. It does not load the models.
 - `memory-tool restore <id>`: brings a memory back from the trash, or makes a replaced one active again. It does not load the models.
 - `memory-tool purge`: empties the trash now instead of waiting 30 days. It does not load the models.
 - `memory-tool export <file> [--project P]`: exports to JSON (every project if you do not pass `--project`). It does not load the models.
@@ -124,9 +124,20 @@ Wherever an id is asked for, its first 8 characters (the ones `list` and the ses
 
 A database written before these fields existed (schema v2) is migrated when it is opened, after a copy is saved as `memory.db.v2.bak`. Every memory becomes `active`, and the ones that search used to hide because all of their text carried a Spanish phrase such as "descartamos" or "se descartó" ("we discarded", "it was discarded") are flagged `rejected`, once. Fix a wrong flag with `memory_update` and `rejected: false`.
 
+### Global memories
+
+A memory belongs to one project, except the global ones, which apply to all of them. They are for what holds in any repository: your own preferences and conventions, or facts about your machine. A fact about one project stays in that project.
+
+- **Storing.** `memory_store` with `scope: "global"` (`--global` on the command line). No `project_id` is needed.
+- **Searching.** Every project search also searches the global memories, in the same ranking, and returns them labelled `scope: "global"`. `memory_search` with `scope: "global"` (`search --global`) searches only those.
+- **Promoting.** `memory_update` with `scope: "global"` moves a project memory out of its project and keeps its id and dates. There is no way back: delete it and store it in the project.
+- **Replacing.** A global memory is replaced by another global one: store with `supersedes` and `scope: "global"`.
+
+They are stored under the reserved project id `@global`, which is what `list --all` and the exported files show; `list --global` lists only them.
+
 ### Duplicates and updates
 
-If you save something nearly identical (similarity >= 0.94, calibrated with the real models) to an active memory of the same project, `memory_store` does not save it and answers `stored: false` with `duplicate_of` (id, kind, content and similarity) and a hint. If the fact changed, store it again with `supersedes` set to that id. If you are only fixing the text, call `memory_update` with that id (it accepts `content`, `kind`, `metadata`, `rejected` and `restore`, and keeps the `id` and the creation date). If it is something else, repeat the call with `force: true`. On the command line, `store` prints the hint and exits with code 0; `--force` saves anyway.
+If you save something nearly identical (similarity >= 0.94, calibrated with the real models) to an active memory of the same project or to a global one, `memory_store` does not save it and answers `stored: false` with `duplicate_of` (id, kind, content and similarity) and a hint. If the fact changed, store it again with `supersedes` set to that id. If you are only fixing the text, call `memory_update` with that id (it accepts `content`, `kind`, `metadata`, `rejected` and `restore`, and keeps the `id` and the creation date). If it is something else, repeat the call with `force: true`. On the command line, `store` prints the hint and exits with code 0; `--force` saves anyway.
 
 ### Export and import
 
@@ -134,7 +145,7 @@ If you save something nearly identical (similarity >= 0.94, calibrated with the 
 
 ### Session-start context (`context`)
 
-It prints a header and the project's active memories by kind priority (`decision`, `preference`, `command`, `gotcha`, `project`) and, within each kind, from newest to oldest with the rejected alternatives last and marked `(rechazada)` ("rejected"), up to a budget of 4000 characters; what does not fit is summarized in one line, `(+N memorias más: ...)` ("+N more memories"). The project comes from `--project`; otherwise from the `cwd` field of the JSON the hook receives on stdin; otherwise from `MEMORY_TOOL_PROJECT` or the current directory. If there is no database, project or memories, it prints nothing.
+It prints a header, then the global memories in a section of their own (at most 1000 characters, so that they never crowd out the project), then the project's active memories by kind priority (`decision`, `preference`, `command`, `gotcha`, `project`) and, within each kind, from newest to oldest with the rejected alternatives last and marked `(rechazada)` ("rejected"), up to a budget of 4000 characters; what does not fit is summarized in one line, `(+N memorias más: ...)` ("+N more memories"). The project comes from `--project`; otherwise from the `cwd` field of the JSON the hook receives on stdin; otherwise from `MEMORY_TOOL_PROJECT` or the current directory. If there is no database, project or memories, it prints nothing.
 
 ## Data
 
@@ -142,7 +153,7 @@ Everything lives in `~/.memory-tool/`: `memory.db` (SQLite) and `models/`. Set `
 
 ## project_id
 
-Every memory belongs to a project. It is resolved in this order: the explicit argument, then the `MEMORY_TOOL_PROJECT` variable, then the name of the folder that contains the `.git` closest to the current directory. If none applies, the tool returns an error asking for the `project_id`.
+Every memory belongs to a project, or to the reserved `@global` one (see Global memories). The project is resolved in this order: the explicit argument, then the `MEMORY_TOOL_PROJECT` variable, then the name of the folder that contains the `.git` closest to the current directory. If none applies, the tool returns an error asking for the `project_id`.
 
 ## Models and resources
 
